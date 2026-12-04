@@ -88,6 +88,7 @@ class Devtools {
   #stderr = "";
   #exited = null;
   #spawnError = null;
+  #waiters = new Set();
 
   constructor(child) {
     this.child = child;
@@ -119,6 +120,8 @@ class Devtools {
     const gone = () => {
       for (const resolve of this.#pending.values()) resolve({ error: "exited" });
       this.#pending.clear();
+      for (const resolve of this.#waiters) resolve({ error: "exited" });
+      this.#waiters.clear();
     };
     child.on("exit", (code) => {
       this.#exited = code ?? "a signal";
@@ -155,17 +158,27 @@ class Devtools {
     return () => set.delete(listener);
   }
 
-  /** Resolves on the next `method` event, or with { error } if Chrome exits or time runs out. */
+  /** Resolves on the next `method` event, or with { error } if Chrome exits or time runs out. Never rejects. */
   next(method) {
+    if (this.#exited !== null || this.#spawnError) return Promise.resolve({ error: "exited" });
     return Promise.race([
       new Promise((resolve) => {
         const off = this.on(method, (params) => {
           off();
+          this.#waiters.delete(resolve);
           resolve(params);
         });
+        this.#waiters.add(resolve);
       }),
       this.deadline,
     ]);
+  }
+
+  /** Returns the result of next(), or throws the Failure when it is { error } because Chrome exited or time ran out. */
+  settled(result) {
+    if (result.error === "timeout") throw new Failure(`timed out after ${TIMEOUT_MS / 1000} s`);
+    if (result.error === "exited") throw new Failure(this.#goneMessage());
+    return result;
   }
 
   #goneMessage() {
@@ -352,8 +365,7 @@ async function capture(chrome, sceneUrl) {
     const loaded = devtools.next("Page.loadEventFired");
     const navigation = await devtools.call("Page.navigate", { url: sceneUrl }, sessionId);
     if (navigation.errorText) throw new Failure(`could not open the scene: ${navigation.errorText}`);
-    const loadedEvent = await loaded;
-    if (loadedEvent.error === "timeout") throw new Failure(`timed out after ${TIMEOUT_MS / 1000} s`);
+    devtools.settled(await loaded);
 
     if (!(await run('Boolean(window.scene) && typeof window.scene === "object"'))) {
       const why = thrown.length ? `; the page threw:\n  ${thrown.join("\n  ")}` : "";
@@ -373,7 +385,7 @@ async function capture(chrome, sceneUrl) {
 
     const fonts = [];
     for (const { font, loaded: ok, late } of state.fonts) {
-      if (!ok) fonts.push(`font ${show(font)} did not load (offline?); refusing to draw with fallback fonts`);
+      if (!ok) fonts.push(`font ${show(font)} did not load: no web font face matches it or its file could not be fetched (offline?); meta.fonts lists web fonts declared with @font-face or a stylesheet, never system fonts`);
       else if (late) fonts.push(`font ${show(font)} loaded late: it was not ready when scene.ready resolved, so anything drawn before then used a fallback font; await document.fonts.load() for it inside ready`);
     }
     fonts.push(...(await drawnEarly(run)));

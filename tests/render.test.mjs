@@ -115,6 +115,7 @@ describe("a scene that must not render", { ...chrome, concurrency: 4 }, () => {
     ["more than 32 key colors", { meta: { keyColors: Array.from({ length: 33 }, (_, i) => `#0000${i.toString(16).padStart(2, "0")}`) } }, /needs 1 to 32 colors/],
     ["a scene that reports problems", { problems: `["the batch is too big", "the loop does not close"]` }, /the scene reports problems:\n  the batch is too big\n  the loop does not close/],
     ["a font that never loads", { head: MISSING_FACE, meta: { fonts: ["12px Absent"] }, ready: `document.fonts.load("12px Absent").catch(() => {})` }, /font "12px Absent" did not load/],
+    ["a system font in meta.fonts", { meta: { fonts: ["12px Arial"] } }, /font "12px Arial" did not load: no web font face matches it.*never system fonts/],
     ["a ready that cannot fetch its font", { head: MISSING_FACE, ready: `document.fonts.load("12px Absent")` }, /scene\.ready rejected: .*NetworkError.*\n  \(a font or other file could not be fetched: is the network up\?\)/s],
     ["a font the scene did not await", { head: LOCAL_FACE, meta: { fonts: ["12px Present"] } }, /font "12px Present" loaded late/],
     ["a ready that rejects", { ready: `Promise.reject(new Error("no data"))` }, /scene\.ready rejected: .*no data/s],
@@ -225,6 +226,38 @@ describe("limits and the command line", () => {
     r = await render(scene(), [], { CHROME: "/usr/bin/false" });
     assert.equal(r.status, 1);
     assert.match(r.stderr, /chrome exited with code 1/);
+  });
+
+  // a stand-in for Chrome that answers the DevTools commands up to Page.navigate and then dies, so the
+  // renderer is left waiting for a load event that will never come. (It reads the pipe through a socket:
+  // an fs stream parks a threadpool thread in a blocking read, and node then cannot exit.)
+  test("a Chrome that dies while the page loads fails at once, not after the timeout", { timeout: 30_000 }, async () => {
+    const fake = path.join(dir, "fake-chrome");
+    fs.writeFileSync(
+      fake,
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+const net = require("node:net");
+let buffer = "";
+new net.Socket({ fd: 3, readable: true, writable: false }).on("data", (chunk) => {
+  buffer += chunk;
+  let end;
+  while ((end = buffer.indexOf("\\0")) !== -1) {
+    const message = JSON.parse(buffer.slice(0, end));
+    buffer = buffer.slice(end + 1);
+    const result = { "Target.createTarget": { targetId: "t" }, "Target.attachToTarget": { sessionId: "s" } }[message.method] ?? {};
+    fs.writeSync(4, JSON.stringify({ id: message.id, result }) + "\\0");
+    if (message.method === "Page.navigate") setTimeout(() => process.exit(7), 50);
+  }
+});
+`,
+      { mode: 0o755 },
+    );
+    const started = Date.now();
+    const r = await render(scene(), [], { CHROME: fake });
+    assert.equal(r.status, 1, r.stdout);
+    assert.match(r.stderr, /render_gif: chrome exited with code 7/);
+    assert.ok(Date.now() - started < 20_000, "it did not wait out the 300 s timeout");
   });
 
   test("a scene file that is missing fails before any browser starts", async () => {

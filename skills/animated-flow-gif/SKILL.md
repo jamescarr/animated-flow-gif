@@ -96,13 +96,13 @@ window.scene = {
 `render_gif.mjs` stops, with the reason, when:
 
 * `meta` is malformed: sizes are not whole pixels, `frames` is not a whole number of at least 1, `fps` is not a whole number of centiseconds of at least 2 (50, 25, 20, 12.5 and 10 work), `fonts` is not a list of CSS font strings, or `keyColors` is not 1 to 32 distinct lowercase `#rrggbb` strings. All of these are reported at once.
-* A font in `meta.fonts` did not load. Offline renders would otherwise fall back silently.
+* A font in `meta.fonts` did not load: no web font face matches it, or its file could not be fetched. Offline renders would otherwise fall back silently.
 * A font in `meta.fonts` was not loaded yet when `ready` resolved: the scene never awaited it.
 * The scene drew text (`fillText` or `strokeText`) with a font that had not loaded. That text is in a fallback font, and a static layer drawn once keeps it even if the font is awaited afterwards. Await `document.fonts.load()` for every font inside `ready`, before drawing anything.
 * `problems()` returns anything.
 * A frame is not the size `meta` says, or has a transparent pixel. Paint an opaque background every frame.
 
-Under automation `navigator.webdriver` is true: that is how a scene knows not to start its live preview loop. A list of `fonts` may be empty when the scene uses system fonts.
+Under automation `navigator.webdriver` is true: that is how a scene knows not to start its live preview loop. `meta.fonts` lists only web fonts, the ones a stylesheet or `@font-face` declares. A system font such as `12px Arial` has no face to load, so listing it fails the render; a scene that uses only system fonts leaves the list empty.
 
 ## Rules for a scene
 
@@ -112,7 +112,7 @@ Under automation `navigator.webdriver` is true: that is how a scene knows not to
 * **A cell is owned by one item at a time.** The next batch may land only after the last one has left. The template encodes this as `LEAVE_AT + LEAVE_SPREAD < LAND_GAP` and fails the render if it breaks.
 * **Every number on screen is a count of sprites on screen.** Counters, meters and banners are derived from the same state that draws the squares. Never show a rate or total the animation did not earn. Capacities and cadences are animation values, so say so where you ship the figure.
 * **Put scene sanity checks in `problems()`.** A batch bigger than its grid, a burst that sheds nothing. A failing check stops the render with the reason.
-* **List every font in `meta.fonts` and every meaningful color in `meta.keyColors`.** Draw with the same font strings you list.
+* **List every web font in `meta.fonts` and every meaningful color in `meta.keyColors`.** Draw with the same font strings you list. System fonts are never listed.
 
 ## Look
 
@@ -162,7 +162,7 @@ Run after the last edit, not between edits.
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| Render fails with "did not load" | The font's stylesheet or file could not be fetched, or the `<link>` does not match `THEME` | Check the network and that the families in `<link>` are the ones in `THEME`. Do not weaken the check. |
+| Render fails with "did not load" | The font's stylesheet or file could not be fetched, the `<link>` does not match `THEME`, or a system font was listed | Check the network and that the families in `<link>` are the ones in `THEME`. List only web fonts. Do not weaken the check. |
 | Render fails with "loaded late" | `ready` did not await a font listed in `meta.fonts` | `await document.fonts.load(font, text)` for every font in `meta.fonts` before drawing the static layer |
 | Render fails with "drew ... before that font loaded" | Text was drawn, usually the static layer, before the font was awaited | Move the drawing after the `await`. Awaiting afterwards does not redraw what is already on the canvas. |
 | Render fails with "rejected ... NetworkError" | A font file could not be fetched | Same as "did not load" |
