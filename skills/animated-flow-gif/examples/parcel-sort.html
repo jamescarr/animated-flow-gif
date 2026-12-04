@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Parcel hub: sort and load, animated</title>
+<!-- Swap this link when THEME.mono or THEME.caps change. The renderer refuses to draw in a fallback font. -->
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Share+Tech+Mono&display=swap" rel="stylesheet">
+<style>
+  html, body { margin: 0; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="stage" width="800" height="450"></canvas>
+<script>
+/*
+ * A parcel hub: routing by key, then batching by size. Parcels arrive on one belt in mixed order.
+ * A parcel's color is its destination zone. The sorter sends each one to its zone's dock, where a
+ * truck takes 20. A full truck leaves as one load and the next truck starts empty. A parcel whose
+ * label cannot be read turns red at the sorter and drops into the exceptions bin.
+ *
+ * Beat: mixed parcels come in on one belt, a sorter routes each one by its destination zone, and
+ * each truck leaves when it is full.
+ *
+ * Storyboard (seconds, per parcel; e is when it enters the belt, out when its truck leaves):
+ *
+ *   phase       interval               position                                   easing
+ *   belt        e .. e+2.09            left edge to the sorter, single file       linear
+ *   divert      0.6                    sorter to its cell in its zone's truck     quad, bezier
+ *   loaded      .. out                 its cell in the truck                      none
+ *   road        out .. out+1.4         the whole load moves off the right edge    quad in
+ *   exception   scan .. +0.5, 3, 0.3   red: drops to the bin, rests, fades        quad, none
+ *
+ * Each dock sends a truck every 6 s, the three docks 2 s apart, so the loop closes at 12 s. Zone
+ * names, the truck size and the timings are animation values.
+ *
+ * Parcels share one belt, so the schedule is built from the truck side and then fitted to the
+ * belt: each parcel takes the first free belt position at or after the one it wants. problems()
+ * fails the render if a parcel would land in a truck that is leaving or has left.
+ */
+(() => {
+  // ---------- THEME: the only place colors and fonts are chosen ----------
+  // Everything else (tints, rules, the grid, meta.keyColors, meta.fonts) is derived from this block.
+  const THEME = {
+    paper: '#0e0e18',            // the surface directly behind the GIF
+    panel: '#12121e',            // belt, sorter, docks, HUD tiles
+    ink: '#f2f6ff',              // the strongest text
+    text: '#cfd6e6',             // labels
+    muted: '#9aa3b5',            // captions, idle state, a parcel nobody can route
+    accent: '#00f0ff',           // title, rules, grid
+    batch: '#ffe600',            // a truck that is full
+    fail: '#ff3355',             // unreadable labels only
+    sources: ['#00f0ff', '#ff00e6', '#00ff9c'],   // one per destination zone
+    mono: '"JetBrains Mono"',    // numbers and labels
+    caps: '"Share Tech Mono"',   // small capitals
+  };
+  const ZONES = ['north', 'east', 'south'];                   // EDIT: one name per THEME.sources entry
+
+  const W = 800, H = 450, FPS = 20, T = 12, FRAMES = T * FPS;
+
+  // EDIT: the mechanism
+  const CAP = 20;                                             // parcels a truck takes
+  const LOADS = 2, PERIOD = T / LOADS;                        // trucks per dock per loop
+  const FIRST_OUT = [5, 1, 3];                                // when each dock's first truck leaves
+  const EXCEPTIONS = 4;                                       // unreadable labels per loop
+  const BELT_SPEED = 150;                                     // px/s
+  const DIVERT = 0.6, OUT = 1.4, OUT_PX = 420, CLEAR = 0.7;   // CLEAR: no landing this soon after a truck leaves
+  const DROP = 0.5, PARK = 3, FADE = 0.3;
+  const POSITIONS = 132, PITCH = T / POSITIONS;               // belt positions per loop: more than parcels, so gaps
+
+  // ---------- colors and fonts, derived ----------
+  const rgb = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
+  const veil = (hex, alpha) => `rgba(${rgb(hex).join(',')},${alpha})`;
+
+  const { paper: PAPER, panel: PANEL, ink: INK, text: TEXT, muted: MUTED, accent: ACCENT, batch: FULL, fail: RED } = THEME;
+  const COLOR = THEME.sources;
+  const RULE = veil(ACCENT, 0.18), RULE_SOLID = veil(ACCENT, 0.42), GRID = veil(ACCENT, 0.05);
+
+  // ---------- geometry ----------
+  const BELT = { y: 224, h: 24, end: 288 };
+  const SORTER = { x: 288, y: 204, w: 40, h: 40 }, SORT = [308, 224];
+  const BELT_T = (SORT[0] + 6) / BELT_SPEED;                  // seconds from the left edge to the sorter
+  const DOCK = { x: 440, w: 104, h: 44 }, DOCK_CY = [124, 224, 324];
+  const COLS = 10, ROWS = 2;                                  // a truck: pitch 8, size 6
+  const BIN = { x: 266, y: 300, w: 84, h: 40 };
+  const HUD_X = [16, 146, 276, 406, 536];
+
+  // every font the canvas draws with; meta.fonts lists them and `ready` loads them
+  const FONTS = {
+    label: `500 11px ${THEME.mono}`,
+    tag: `11px ${THEME.caps}`,
+    title: `12px ${THEME.caps}`,
+    val: `600 18px ${THEME.mono}`,
+    banner: `600 13px ${THEME.mono}`,
+  };
+  // the characters the scene draws; a font only loads the subsets that cover what it is asked for
+  const GLYPHS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 ·:.-/';
+
+  const cv = document.getElementById('stage');
+  const ctx = cv.getContext('2d');
+  document.documentElement.style.background = PAPER;
+  const stats = { parcels: 0, trucks: ZONES.length * LOADS, exceptions: EXCEPTIONS, latest: 0 };
+  const parcels = [];
+  let staticLayer = null;
+
+  // ---------- helpers ----------
+  function mulberry32(seed) {
+    return () => {
+      seed |= 0; seed = (seed + 0x6D2B79F5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const easeQuad = u => (u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2);
+  const mod = (a, n) => ((a % n) + n) % n;
+  // The time of a sprite whose life starts at t0. Truck departures fall on frame boundaries, so the
+  // time is nudged forward: "at or after" then holds on the boundary frame however the floats rounded.
+  const NUDGE = 1e-7;
+  const local = (t, t0) => t0 + mod(t - t0 + NUDGE, T);
+  function bez(p0, c1, c2, p3, u) {
+    const v = 1 - u, a = v * v * v, b = 3 * v * v * u, c = 3 * v * u * u, d = u * u * u;
+    return [a * p0[0] + b * c1[0] + c * c2[0] + d * p3[0], a * p0[1] + b * c1[1] + c * c2[1] + d * p3[1]];
+  }
+  // cell s of the truck at a dock; the bottom row fills first
+  const cell = (zone, s) => [DOCK.x + 12 + (s % COLS) * 8 + 3, DOCK_CY[zone] + 4 - Math.floor(s / COLS) * 8];
+  const binCell = s => [BIN.x + 18 + s * 16, BIN.y + 22];
+
+  // ---------- schedule ----------
+  function precompute() {
+    const rand = mulberry32(11);
+    const wanted = [];
+    for (let zone = 0; zone < ZONES.length; zone++) {
+      for (let k = 0; k < LOADS; k++) {
+        const out = FIRST_OUT[zone] + k * PERIOD;             // this truck leaves at `out`
+        const from = out - PERIOD + CLEAR + 0.1, to = out - 0.6;
+        for (let c = 0; c < CAP; c++) {
+          wanted.push({ zone, out, land: from + ((c + 0.5 + (rand() - 0.5) * 0.8) * (to - from)) / CAP });
+        }
+      }
+    }
+    for (let x = 0; x < EXCEPTIONS; x++) {
+      wanted.push({ zone: -1, slot: x, land: 1.4 + (x * T) / EXCEPTIONS + rand() * 0.6 + DIVERT });
+    }
+    // One belt, single file: each parcel takes the first free belt position at or after the one it
+    // wants. Three copies of the loop, in time order, so the queue is right across the wrap.
+    const all = [-T, 0, T]
+      .flatMap(copy => wanted.map(w => ({ ...w, copy, enter: w.land + copy - DIVERT - BELT_T })))
+      .sort((a, b) => a.enter - b.enter);
+    let last = -Infinity;
+    for (const w of all) {
+      last = Math.max(last + 1, Math.ceil(w.enter / PITCH - 1e-9));
+      if (w.copy !== 0) continue;
+      const t0 = last * PITCH;
+      stats.latest = Math.max(stats.latest, +(t0 - w.enter).toFixed(3));
+      parcels.push({ zone: w.zone, slot: w.slot, out: w.out, t0, scan: t0 + BELT_T, land: t0 + BELT_T + DIVERT });
+    }
+    // a parcel's cell is its place in the order its truck was loaded
+    for (let zone = 0; zone < ZONES.length; zone++) {
+      for (let k = 0; k < LOADS; k++) {
+        const out = FIRST_OUT[zone] + k * PERIOD;
+        parcels.filter(p => p.zone === zone && p.out === out).sort((a, b) => a.land - b.land).forEach((p, s) => { p.slot = s; });
+      }
+    }
+    stats.parcels = parcels.length;
+  }
+
+  // ---------- drawing ----------
+  function text(g, s, x, y, font, color, align = 'left', spacing = '0em') {
+    g.font = `${font}, monospace`; g.fillStyle = color; g.textAlign = align; g.letterSpacing = spacing; g.fillText(s, x, y);
+  }
+  function square(x, y, color, alpha, size = 6) {
+    ctx.globalAlpha = alpha; ctx.fillStyle = color;
+    ctx.fillRect(Math.round(x - size / 2), Math.round(y - size / 2), size, size);
+  }
+  const GHOSTS = [[0.05, 0.45], [0.10, 0.25], [0.15, 0.12]];
+  function flyer(posAt, tau, t0, color) {                     // a moving square: halo, trail, square
+    const p = posAt(tau);
+    square(p[0], p[1], color, 0.22, 10);
+    for (const [d, a] of GHOSTS) {
+      if (tau - d < t0) continue;
+      const g = posAt(tau - d);
+      square(g[0], g[1], color, a);
+    }
+    square(p[0], p[1], color, 1);
+  }
+
+  function drawStatic(g) {
+    g.fillStyle = PAPER; g.fillRect(0, 0, W, H);
+    g.strokeStyle = GRID; g.lineWidth = 1; g.beginPath();
+    for (let x = 0; x <= W; x += 24) { g.moveTo(x + 0.5, 0); g.lineTo(x + 0.5, H); }
+    for (let y = 0; y <= H; y += 24) { g.moveTo(0, y + 0.5); g.lineTo(W, y + 0.5); }
+    g.stroke();
+
+    text(g, 'PARCEL HUB · SORT AND LOAD', 16, 24, FONTS.title, ACCENT, 'left', '0.17em');
+    text(g, 'INBOUND', 16, 70, FONTS.tag, MUTED, 'left', '0.14em');
+    text(g, 'SORTER', SORT[0], 70, FONTS.tag, MUTED, 'center', '0.14em');
+    text(g, 'DOCKS', DOCK.x + DOCK.w / 2, 70, FONTS.tag, MUTED, 'center', '0.14em');
+    text(g, 'ROAD', 680, 70, FONTS.tag, MUTED, 'center', '0.14em');
+
+    // the belt
+    const top = BELT.y - BELT.h / 2, bottom = BELT.y + BELT.h / 2;
+    g.fillStyle = PANEL; g.fillRect(0, top, BELT.end, BELT.h);
+    g.strokeStyle = RULE_SOLID; g.beginPath();
+    g.moveTo(0, top + 0.5); g.lineTo(BELT.end, top + 0.5);
+    g.moveTo(0, bottom - 0.5); g.lineTo(BELT.end, bottom - 0.5);
+    g.stroke();
+    text(g, 'one belt, mixed', 16, top - 8, FONTS.label, TEXT);
+
+    // sorter to docks, sorter to the exceptions bin
+    g.strokeStyle = RULE;
+    for (const cy of DOCK_CY) {
+      g.beginPath(); g.moveTo(SORTER.x + SORTER.w, BELT.y + 0.5); g.bezierCurveTo(384, BELT.y, 396, cy, DOCK.x, cy + 0.5); g.stroke();
+    }
+    g.setLineDash([3, 3]); g.strokeStyle = veil(RED, 0.45); g.beginPath();
+    g.moveTo(SORT[0] + 0.5, SORTER.y + SORTER.h); g.lineTo(SORT[0] + 0.5, BIN.y); g.stroke();
+    g.setLineDash([]);
+
+    // the sorter
+    g.beginPath(); g.roundRect(SORTER.x + 0.5, SORTER.y + 0.5, SORTER.w - 1, SORTER.h - 1, 4);
+    g.fillStyle = PANEL; g.fill(); g.strokeStyle = veil(ACCENT, 0.7); g.stroke();
+    text(g, 'scan', SORT[0], SORTER.y - 8, FONTS.label, TEXT, 'center');
+
+    // the exceptions bin
+    g.beginPath(); g.roundRect(BIN.x + 0.5, BIN.y + 0.5, BIN.w - 1, BIN.h - 1, 4);
+    g.fillStyle = PANEL; g.fill(); g.strokeStyle = veil(RED, 0.5); g.stroke();
+    text(g, 'exceptions', BIN.x + BIN.w / 2, BIN.y + BIN.h + 16, FONTS.label, MUTED, 'center');
+
+    // the docks, and the road each truck takes
+    ZONES.forEach((name, zone) => {
+      const cy = DOCK_CY[zone];
+      g.setLineDash([4, 3]); g.strokeStyle = RULE; g.beginPath();
+      g.moveTo(DOCK.x + DOCK.w, cy + 0.5); g.lineTo(W, cy + 0.5); g.stroke(); g.setLineDash([]);
+      g.beginPath(); g.roundRect(DOCK.x + 0.5, cy - DOCK.h / 2 + 0.5, DOCK.w - 1, DOCK.h - 1, 6);
+      g.fillStyle = PANEL; g.fill(); g.globalAlpha = 0.7; g.strokeStyle = COLOR[zone]; g.stroke(); g.globalAlpha = 1;
+      text(g, name, DOCK.x, cy - 28, FONTS.label, TEXT);
+    });
+
+    ['ON BELT', 'SORTING', 'LOADING', 'ON THE ROAD', 'EXCEPTIONS'].forEach((label, i) => {
+      g.beginPath(); g.roundRect(HUD_X[i], 390, 122, 44, 4);
+      g.fillStyle = PANEL; g.fill(); g.strokeStyle = RULE; g.lineWidth = 1; g.stroke();
+      text(g, label, HUD_X[i] + 10, 406, FONTS.tag, MUTED, 'left', '0.14em');
+    });
+  }
+
+  function render(i) {
+    const t = mod(i, FRAMES) / FPS;
+    ctx.globalAlpha = 1;
+    ctx.drawImage(staticLayer, 0, 0);
+
+    const counts = { belt: 0, sorting: 0, loading: 0, road: 0, exceptions: 0 };
+    const inTruck = ZONES.map(() => 0);
+    const late = [];                                                  // moving squares, drawn over what is at rest
+    let tag = null;
+    const say = (rank, s, color) => { if (!tag || rank < tag.rank) tag = { rank, s, color }; };
+
+    for (const p of parcels) {
+      const tau = local(t, p.t0);
+      const lost = p.zone < 0, color = lost ? MUTED : COLOR[p.zone];
+      if (tau < p.scan) {                                             // on the belt
+        square(-6 + BELT_SPEED * (tau - p.t0), BELT.y, color, 1);
+        counts.belt++;
+        continue;
+      }
+      if (lost) {                                                     // unreadable: red, into the bin
+        const dt = tau - p.scan;
+        if (dt >= DROP + PARK + FADE) continue;
+        counts.exceptions++;
+        if (dt < 0.9) say(0, 'LABEL UNREADABLE · EXCEPTION', RED);
+        if (dt < 0.4) {
+          ctx.globalAlpha = 1; ctx.strokeStyle = RED; ctx.lineWidth = 2;
+          ctx.strokeRect(SORTER.x + 2, SORTER.y + 2, SORTER.w - 4, SORTER.h - 4);
+        }
+        const rest = binCell(p.slot);
+        if (dt < DROP) {
+          const posAt = x => bez(SORT, [SORT[0], 262], [rest[0], 280], rest, easeQuad((x - p.scan) / DROP));
+          late.push(() => flyer(posAt, tau, p.scan, RED));
+        } else {
+          square(rest[0], rest[1], RED, dt < DROP + PARK ? 1 : 1 - (dt - DROP - PARK) / FADE);
+        }
+        continue;
+      }
+      const c = cell(p.zone, p.slot);
+      if (tau < p.land) {                                             // diverted to its zone's dock
+        const posAt = x => bez(SORT, [384, BELT.y], [396, c[1]], c, easeQuad((x - p.scan) / DIVERT));
+        late.push(() => flyer(posAt, tau, p.scan, color));
+        counts.sorting++;
+      } else if (tau < p.out) {                                       // in the truck
+        square(c[0], c[1], color, 1);
+        counts.loading++;
+        inTruck[p.zone]++;
+      } else {                                                        // on the road, with the rest of the load
+        const u = (tau - p.out) / OUT, x = c[0] + OUT_PX * u * u;
+        if (x < W + 3) { square(x, c[1], color, 1); counts.road++; }
+      }
+    }
+    for (const draw of late) draw();
+    ctx.globalAlpha = 1;
+
+    ZONES.forEach((name, zone) => {
+      const cy = DOCK_CY[zone], color = COLOR[zone];
+      text(ctx, `${String(inTruck[zone]).padStart(2, '0')}/${CAP}`, DOCK.x + DOCK.w, cy - 28, FONTS.label, color, 'right');
+      const since = mod(t + NUDGE - FIRST_OUT[zone], PERIOD);         // seconds since this dock's last truck left
+      if (since < OUT) {                                              // the truck itself
+        const u = since / OUT, x = DOCK.x + OUT_PX * u * u;
+        ctx.globalAlpha = 0.8; ctx.strokeStyle = color; ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.roundRect(x + 4.5, cy - 13.5, DOCK.w - 9, 27, 4); ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
+      if (since < 0.4) {                                              // full: the dock flashes
+        ctx.strokeStyle = FULL; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.roundRect(DOCK.x + 1, cy - DOCK.h / 2 + 1, DOCK.w - 2, DOCK.h - 2, 6); ctx.stroke();
+      }
+      if (since < 1.2) {
+        ctx.globalAlpha = since < 0.9 ? 1 : 1 - (since - 0.9) / 0.3;
+        text(ctx, `${CAP} PARCELS · 1 TRUCK`, DOCK.x, cy + 40, FONTS.banner, FULL);
+        ctx.globalAlpha = 1;
+      }
+      if (since < 0.9) say(1, `TRUCK FULL · ${name.toUpperCase()} LEAVES`, FULL);
+    });
+
+    if (!tag) tag = { s: 'SORTING BY ZONE', color: MUTED };
+    text(ctx, tag.s, 784, 24, FONTS.tag, tag.color, 'right', '0.14em');
+
+    [[counts.belt, INK], [counts.sorting, ACCENT], [counts.loading, FULL], [counts.road, TEXT],
+      [counts.exceptions, counts.exceptions ? RED : MUTED]]
+      .forEach(([v, c], k) => text(ctx, String(v), HUD_X[k] + 10, 426, FONTS.val, c));
+  }
+
+  // ---------- public contract (render_gif.mjs reads this) ----------
+  const ready = (async () => {
+    await Promise.all(Object.values(FONTS).map(font => document.fonts.load(font, GLYPHS)));
+    await document.fonts.ready;
+    precompute();
+    staticLayer = document.createElement('canvas');
+    staticLayer.width = W; staticLayer.height = H;
+    drawStatic(staticLayer.getContext('2d'));
+    if (!navigator.webdriver) {                                       // preview when opened by hand
+      const loop = () => { render(Math.floor((performance.now() / 1000) * FPS)); requestAnimationFrame(loop); };
+      requestAnimationFrame(loop);
+    }
+  })();
+
+  window.scene = {
+    meta: {
+      width: W, height: H, fps: FPS, frames: FRAMES,
+      // the renderer refuses to draw if one of these faces did not load, or loaded after `ready`
+      fonts: Object.values(FONTS),
+      // colors that carry meaning stay exact in the GIF palette: 1 to 32, distinct, lowercase
+      keyColors: [...new Set([PAPER, INK, ACCENT, ...COLOR, FULL, RED])],
+    },
+    ready,
+    frame(i) { render(i); return cv.toDataURL('image/png'); },
+    stats,
+    problems() {                                                      // schedule sanity, fails the render
+      const out = [];
+      if (CAP > COLS * ROWS) out.push(`a truck of ${CAP} does not fit its ${COLS * ROWS} cells`);
+      if (COLOR.length < ZONES.length) out.push(`THEME.sources has ${COLOR.length} colors for ${ZONES.length} zones`);
+      if (PITCH * BELT_SPEED < 8) out.push('parcels overlap on the belt');
+      if (OUT_PX * (CLEAR / OUT) ** 2 < COLS * 8) out.push('a truck has not cleared its dock when the next parcel may land');
+      const sorted = parcels.filter(p => p.zone >= 0);
+      if (sorted.some(p => p.land > p.out - 0.1)) out.push('a parcel lands in a truck that is already leaving');
+      if (sorted.some(p => p.land < p.out - PERIOD + CLEAR)) out.push('a parcel lands in cells the last truck has not left yet');
+      if (parcels.some(p => (p.zone < 0 ? p.scan + DROP + PARK + FADE : p.out + OUT) - p.t0 >= T)) out.push('a parcel is on screen for a whole loop');
+      if (EXCEPTIONS < 1) out.push('the exceptions bin is drawn but nothing goes into it');
+      return out;
+    },
+  };
+})();
+</script>
+</body>
+</html>

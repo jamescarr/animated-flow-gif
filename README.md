@@ -2,13 +2,44 @@
 
 Looping flow GIFs for posts, READMEs and docs: colored items stream in, fill a batch or queue, get processed and ship out, with live counters. You write one HTML page that draws a canvas as a function of time. A dependency-free Node script runs it in headless Chrome and writes the GIF, with a shared palette, frame differencing and checks that stop a bad render before it ships. It is packaged as the Agent Skill `animated-flow-gif`, so a coding agent can build one to match your site, render it and look at the result on its own.
 
+![A checklist of bullets on the left, hollow while they wait and solid when ready. Three worktrees each carry one bullet through five stations: PLAN, where hollow todo steps appear; BUILD, where the steps turn solid; CHECKS, which only one worktree is in at a time because a single lock moves between them; REVIEW, where two findings are ringed; and CI. When CI is green the steps squash into one square that joins main, and a tick travels back along a rail to make a waiting bullet ready. Once per loop CI goes red for a fix round, one worktree waits for the lock, and one bullet turns red in PLAN and parks as blocked](docs/software-factory.gif)
+
+That is [`examples/software-factory.html`](skills/animated-flow-gif/examples/software-factory.html), a 12 second loop of a software factory: a committed checklist worked by three agents in parallel, each in its own git worktree, the way [my plan loop](https://james-carr.org/posts/2026-10-24-my-plan-loop-spinning-up-agents-to-run-a-checklist/) runs. It is 0.43 MB.
+
+## Demos
+
+The skill ships four finished scenes, one per kind of mechanism. An agent reads the one closest to what you ask for. All four are 12 second loops at 800 by 450.
+
+| Scene | Mechanism | GIF |
+| --- | --- | --- |
+| [`software-factory.html`](skills/animated-flow-gif/examples/software-factory.html) | A worker pool with one shared lock, a gate with a retry, and a return path that releases the next item | 0.43 MB |
+| [`group-commit-flow.html`](skills/animated-flow-gif/examples/group-commit-flow.html) | Batching into one commit, replies on a return rail, load shedding | 2.7 MB |
+| [`parcel-sort.html`](skills/animated-flow-gif/examples/parcel-sort.html) | Routing by key, then batches released by size | 0.67 MB |
+| [`kitchen-pass.html`](skills/animated-flow-gif/examples/kitchen-pass.html) | Scatter and gather: a split, work of different lengths, a join that waits | 0.34 MB |
+
+### Databases: group commit
+
 ![Hooks from six providers fill four batcher partitions, hop into the writer's open group, slide into the write-ahead log as one group, take one fsync and ship out through four sinks while each provider gets its 201 back along a rail; midway a burst sheds some hooks with a 503](docs/group-commit-flow.gif)
 
-That is [`examples/group-commit-flow.html`](skills/animated-flow-gif/examples/group-commit-flow.html), a 12 second loop of the group commit in [Ankusa](https://github.com/jamescarr/ankusa), 2.7 MB. The starter the skill copies is much smaller:
+The group commit in [Ankusa](https://github.com/jamescarr/ankusa): one fsync answers every caller in the group.
+
+### Logistics: a parcel hub
+
+![Parcels in three colors arrive in mixed order on one belt. A sorter sends each to the dock of its color, where it takes a cell in a truck of twenty. A full truck flashes and leaves along the road as one load, and the dock starts filling again. Now and then a gray parcel turns red at the scanner and drops into an exceptions bin](docs/parcel-sort.gif)
+
+A parcel's color is its destination zone, so a mixed stream turns into three single-color loads.
+
+### Restaurants: a kitchen pass
+
+![Orders arrive as small groups of squares from dine-in, pickup and delivery. At the fire point each order splits: its dishes fly to free slots at the grill, the fryer and the cold station and cook there for different times. On the pass each open order has a ticket with a hollow place for every dish. Dishes from the fast stations arrive first and wait; when the last one arrives the ticket flashes and the whole order leaves together](docs/kitchen-pass.gif)
+
+Fast dishes wait at the pass for the slow one, and the order leaves as one.
+
+### The starter
 
 ![Items from three sources fill a batch box that flushes every three seconds into a pipe](docs/template.gif)
 
-One `THEME` block in the starter holds every color and font, so matching your site is a matter of editing it. [`SKILL.md`](skills/animated-flow-gif/SKILL.md) has a light preset.
+This is what the skill copies. One `THEME` block in it holds every color and font, so matching your site is a matter of editing it. [`SKILL.md`](skills/animated-flow-gif/SKILL.md) has a light preset.
 
 ## Install
 
@@ -82,7 +113,7 @@ All frames share one 255 color palette that starts with the scene's `meta.keyCol
 node --test
 ```
 
-The codec and command line tests need nothing. The render tests drive Chrome over small offline scenes and skip without one; the two that render the bundled scenes need the network (`FLOW_GIF_OFFLINE=1` skips them). CI validates the skill with the Agent Skills reference validator:
+The codec and command line tests need nothing. The render tests drive Chrome over small offline scenes and skip without one; the ones that render the starter and every example need the network (`FLOW_GIF_OFFLINE=1` skips them). CI validates the skill with the Agent Skills reference validator:
 
 ```sh
 uvx --from skills-ref==0.1.1 agentskills validate skills/animated-flow-gif
@@ -90,11 +121,12 @@ uvx --from skills-ref==0.1.1 agentskills validate skills/animated-flow-gif
 
 ```
 .claude-plugin/        plugin and marketplace manifests
-docs/                  the GIFs above, kept out of the skill so they do not install into every agent
+docs/                  the GIFs above, outside the skill folder so `npx skills add` does not copy them into every agent
+                       (a Claude Code plugin install caches the whole repository, GIFs included)
 skills/animated-flow-gif/
   SKILL.md             the skill
   assets/template.html starter scene with the THEME block
-  examples/            the group commit scene
+  examples/            four finished scenes: software factory, group commit, parcel hub, kitchen pass
   scripts/             render_gif.mjs, gif_stills.mjs and the GIF and PNG codec
 tests/
 ```

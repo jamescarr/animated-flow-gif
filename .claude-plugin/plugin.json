@@ -1,7 +1,7 @@
 {
   "name": "animated-flow-gif",
   "description": "Build looping neon-style flow GIFs (queues, batching, fan-out, retries) from one HTML canvas scene, rendered by headless Chrome with a dependency-free Node script.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": { "name": "James Carr", "url": "https://github.com/jamescarr" },
   "repository": "https://github.com/jamescarr/animated-flow-gif",
   "license": "MIT",

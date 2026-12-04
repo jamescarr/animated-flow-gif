@@ -11,7 +11,7 @@ license: MIT
 compatibility: "needs node >= 22 and Chrome, Chromium, Brave or Edge (CHROME overrides the lookup); the bundled scenes also need network access to Google Fonts"
 metadata:
   author: jamescarr
-  version: "1.0.0"
+  version: "1.1.0"
 ---
 # Animated flow GIF
 
@@ -19,14 +19,21 @@ A scene is one HTML page that draws a canvas as a pure function of time. `script
 
 `<skill-dir>` below is the directory this skill is installed in, for example `~/.claude/skills/animated-flow-gif`, `~/.omp/agent/skills/animated-flow-gif` or `.agents/skills/animated-flow-gif`, and `skills/animated-flow-gif` in the https://github.com/jamescarr/animated-flow-gif repo.
 
-Read `<skill-dir>/examples/group-commit-flow.html` before writing a scene: it is a finished one, with six providers, four partitions, a writer, a store, four sinks, a return rail and a load-shedding burst.
+Read a finished scene before writing one: the example whose mechanism is closest to yours.
+
+| Example | Mechanism | Read it for |
+| --- | --- | --- |
+| `examples/software-factory.html` | A worker pool with one shared lock, a gate with a retry, a return path that releases the next item | A schedule written as a table, blocks that move between stations, a `problems()` that checks a mutex and that the loop closes |
+| `examples/group-commit-flow.html` | Batching into one commit, replies on a return rail, load shedding | Three copies of the loop for buffers and groups that cross the wrap |
+| `examples/parcel-sort.html` | Routing by key, then batches released by size | A schedule built from the far end and fitted to one shared belt |
+| `examples/kitchen-pass.html` | Scatter and gather: a split, work of different lengths, a join that waits | Slots and tickets handed out first-free across the wrap |
 
 ## Files
 
 | Path | What |
 | --- | --- |
 | `assets/template.html` | Starter scene: three sources, a batch box that flushes every 3 s, a pipe. One `THEME` block holds every color and font. Renders as it stands. |
-| `examples/group-commit-flow.html` | The reference scene, 2.7 MB as a GIF. |
+| `examples/*.html` | Four finished scenes, listed above. As GIFs they run from 0.34 MB to 2.7 MB. |
 | `scripts/render_gif.mjs` | Scene to GIF. Checks meta, fonts, the scene's `problems()` and every frame, shares one palette, enforces a size budget. |
 | `scripts/gif_stills.mjs` | GIF to PNG stills, to look at what was written. |
 | `scripts/gif.mjs`, `scripts/png.mjs` | The codec both scripts use. No need to read them. |
@@ -173,3 +180,4 @@ Run after the last edit, not between edits.
 | Render rejects `fps` | Delay is not whole centiseconds | Use 10, 12.5, 20, 25 or 50 |
 | Render rejects a frame | Transparent pixels, or a canvas of another size than `meta` | Paint the background every frame; keep the canvas at `meta.width` by `meta.height` |
 | GIF over budget | Too many colors or too much moving at once | Fewer ghosts, then 12.5 fps. Never a smaller canvas. |
+| A sprite blinks, or a count is off, for one frame | An event time falls exactly on a frame time and float rounding flips an "at or after" | Nudge the sprite's local time forward by a tiny amount, as `examples/software-factory.html` does |
