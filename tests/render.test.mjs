@@ -275,9 +275,12 @@ new net.Socket({ fd: 3, readable: true, writable: false }).on("data", (chunk) =>
   });
 });
 
-describe("the bundled scenes", network, () => {
-  for (const [name, file] of [["the template", "assets/template.html"], ["the group commit example", "examples/group-commit-flow.html"]]) {
-    test(`${name} renders under 4 MB with its key colors exact`, async () => {
+// the starter and every scene under examples/, so a new example is covered without touching this file
+const BUNDLED = ["assets/template.html", ...fs.readdirSync(path.join(SKILL, "examples")).filter((f) => f.endsWith(".html")).sort().map((f) => `examples/${f}`)];
+
+describe("the bundled scenes", { ...network, concurrency: 2 }, () => {
+  for (const file of BUNDLED) {
+    test(`${file} renders under 4 MB with its key colors exact`, async () => {
       const out = path.join(dir, `${path.basename(file, ".html")}.gif`);
       const r = await run("render_gif.mjs", [path.join(SKILL, file), out]);
       assert.equal(r.status, 0, r.stderr);
