@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { after, describe, test } from "node:test";
+import { after, before, describe, test } from "node:test";
 import { decodeGif } from "../skills/animated-flow-gif/scripts/gif.mjs";
 import { run, SKILL } from "./helpers.mjs";
 
@@ -146,6 +146,66 @@ describe("a scene that must not render", { ...chrome, concurrency: 4 }, () => {
     const r = await render(`<!DOCTYPE html><html><body><script>throw new Error("boom in the scene script");</script></body></html>`);
     assert.equal(r.status, 1);
     assert.match(r.stderr, /the page defines no window\.scene; the page threw:\n  .*boom in the scene script/s);
+  });
+});
+
+// A face that loads from a file takes a real, asynchronous fetch, like a web font. (A local() face is
+// loaded the moment the scene draws with it, so it cannot show a scene drawing in a fallback font.)
+// The file is any TrueType font the machine has.
+const FONT_FILE = [
+  "/System/Library/Fonts/Supplemental/Arial.ttf",
+  "/Library/Fonts/Arial.ttf",
+  "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+  "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+  "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+  "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+  "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+  "C:\\Windows\\Fonts\\arial.ttf",
+].find((file) => fs.existsSync(file));
+const fetched = { skip: (!hasChrome && "no Chrome or Chromium found") || (!FONT_FILE && "no TrueType font file found on this machine") };
+const FILE_FACE = `<style>@font-face { font-family: Fetched; src: url(fetched.ttf); }</style>`;
+
+describe("a font fetched from a file", fetched, () => {
+  before(() => fs.copyFileSync(FONT_FILE, path.join(dir, "fetched.ttf")));
+
+  test("renders when the scene awaited it", async () => {
+    const r = await render(scene({ head: FILE_FACE, meta: { fonts: ["12px Fetched"] }, ready: `document.fonts.load("12px Fetched").then(() => {})` }));
+    assert.equal(r.status, 0, r.stderr);
+  });
+
+  // drawing with a face starts loading it, so by the time the renderer asks it may well have arrived:
+  // the renderer has to know what was loaded when `ready` resolved, not when it looks
+  test("fails as loaded late when the scene drew with it without awaiting", async () => {
+    const r = await render(scene({ head: FILE_FACE, meta: { fonts: ["12px Fetched"] }, ready: `(async () => { ctx.font = "12px Fetched"; ctx.fillText("x", 4, 20); })()` }));
+    assert.equal(r.status, 1, r.stdout);
+    assert.match(r.stderr, /font "12px Fetched" loaded late/);
+  });
+
+  // the realistic mistake: the static layer is drawn at once and the font awaited afterwards. By the time
+  // `ready` resolves the face is loaded, so only the draw itself shows that the layer is in a fallback font.
+  test("fails when the scene drew with it before awaiting it", async () => {
+    const r = await render(
+      scene({
+        head: FILE_FACE,
+        meta: { fonts: ["12px Fetched"] },
+        ready: `(async () => { ctx.font = "12px Fetched"; ctx.fillText("x", 4, 20); await document.fonts.load("12px Fetched"); })()`,
+      }),
+    );
+    assert.equal(r.status, 1, r.stdout);
+    assert.match(r.stderr, /the scene drew "x" in 12px Fetched before that font loaded/);
+    assert.doesNotMatch(r.stderr, /loaded late/, "the font was loaded by the time ready resolved");
+  });
+
+  test("renders when text is only drawn once the font has loaded, in ready and in every frame", async () => {
+    const r = await render(
+      scene({
+        head: FILE_FACE,
+        meta: { fonts: ["12px Fetched"] },
+        ready: `document.fonts.load("12px Fetched").then(() => { ctx.font = "12px Fetched"; ctx.fillText("static", 2, 8); })`,
+        frame: `(i) => { draw(i); ctx.font = "12px Fetched"; ctx.fillText(String(i), 2, 44); return cv.toDataURL("image/png"); }`,
+      }),
+    );
+    assert.equal(r.status, 0, r.stderr);
   });
 });
 

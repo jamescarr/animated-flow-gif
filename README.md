@@ -70,7 +70,7 @@ node skills/animated-flow-gif/scripts/gif_stills.mjs my-scene.gif 120 --dir stil
 
 `render_gif.mjs` prints `my-scene.gif: 240 frames at 20 fps, 800x450, N bytes, stats {...}` and exits 1, with the reason, if:
 
-- `meta` is malformed, a listed font did not load or only loaded after `ready` resolved, or the scene's own `problems()` reports something;
+- `meta` is malformed, a listed font did not load, was not awaited, or the scene drew text before it loaded, or the scene's own `problems()` reports something;
 - a frame is the wrong size or has transparent pixels;
 - the file is over `--max-bytes` (default 4,000,000), which it writes anyway so you can look.
 

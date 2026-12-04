@@ -11,11 +11,11 @@
 //     problems()  a list of strings, empty when the schedule is fit to draw
 //
 // The page is loaded in headless Chrome over the DevTools pipe. The render stops, with the reason on
-// stderr, if meta is malformed, a font in meta.fonts did not load (or only loaded after `ready`
-// resolved), the scene reports problems, or a frame has the wrong size or transparent pixels. Then
-// every frame is collected and written with one shared palette that starts with meta.keyColors,
-// exactly, so the colors that carry meaning cannot be muddied by the fit. Each frame after the first
-// stores only the pixels that changed.
+// stderr, if meta is malformed, a font in meta.fonts did not load or was not loaded when `ready`
+// resolved, the scene drew text before its font loaded, the scene reports problems, or a frame has
+// the wrong size or transparent pixels. Then every frame is collected and written with one shared
+// palette that starts with meta.keyColors, exactly, so the colors that carry meaning cannot be
+// muddied by the fit. Each frame after the first stores only the pixels that changed.
 //
 // Chrome is found through $CHROME, then the usual app paths and PATH names. Under automation
 // navigator.webdriver is true, which is how a scene knows not to start its live preview loop.
@@ -206,9 +206,57 @@ function removeProfile(dir) {
   }
 }
 
-// Runs once `ready` has resolved. For every face a meta.fonts entry matches, `before` says whether it
-// was already loaded at that moment: a face that is only loaded now by load() below was not awaited by
-// the scene, so its static layer was drawn in a fallback font.
+// Registered before the page loads. It does two things.
+//
+// It watches for window.scene to be assigned and, the moment its `ready` promise resolves (a microtask
+// later, before any font download can finish), records the status of every font face. A face that is
+// only loaded after that point was not awaited by the scene. Looking later is too late: drawing with a
+// face starts loading it, and by the time the renderer asks, it has usually arrived.
+//
+// It also wraps fillText and strokeText and records every text drawn while its font had not loaded,
+// which is the harm itself: a static layer drawn in a fallback font and then kept, even if the scene
+// awaits the font afterwards. (check() is true for a family the page never declared, so a font that
+// never arrived is the job of the meta.fonts check, not this one.)
+const WATCH_PAGE = `(() => {
+  let current;
+  Object.defineProperty(window, "scene", {
+    configurable: true,
+    enumerable: true,
+    get: () => current,
+    set: (value) => {
+      current = value;
+      const ready = value && value.ready;
+      if (ready && typeof ready.then === "function") {
+        ready.then(
+          () => { window.__flowGifFaces = new Map([...document.fonts].map((face) => [face, face.status])); },
+          () => {},
+        );
+      }
+    },
+  });
+
+  const early = (window.__flowGifEarly = []);
+  const seen = new Set();
+  const watch = (prototype, name) => {
+    const draw = prototype[name];
+    prototype[name] = function (text, ...rest) {
+      const key = this.font + "\u0000" + text;
+      if (!seen.has(key)) {
+        seen.add(key);
+        try {
+          if (!document.fonts.check(this.font, String(text)) && early.length < 10) early.push({ font: this.font, text: String(text) });
+        } catch (error) {
+          /* a font string check() cannot parse is not ours to report */
+        }
+      }
+      return draw.call(this, text, ...rest);
+    };
+  };
+  for (const prototype of [window.CanvasRenderingContext2D?.prototype, window.OffscreenCanvasRenderingContext2D?.prototype]) {
+    if (prototype) for (const name of ["fillText", "strokeText"]) watch(prototype, name);
+  }
+})()`;
+
 // FontFaceSet.check() is true for a family the set does not contain, so it cannot tell "loaded" from
 // "never arrived" offline; load() resolves to the matching faces, and none means the face is missing.
 const AFTER_READY = `(async () => {
@@ -218,7 +266,7 @@ const AFTER_READY = `(async () => {
   } catch (error) {
     return { rejected: String((error && error.stack) || error) };
   }
-  const before = new Map([...document.fonts].map((face) => [face, face.status]));
+  const before = window.__flowGifFaces || new Map([...document.fonts].map((face) => [face, face.status]));
   const meta = scene.meta;
   const listed = meta && Array.isArray(meta.fonts) ? meta.fonts.filter((font) => typeof font === "string") : [];
   const fonts = [];
@@ -299,6 +347,7 @@ async function capture(chrome, sceneUrl) {
     const thrown = [];
     devtools.on("Runtime.exceptionThrown", (event) => thrown.push(describe(event.exceptionDetails)));
     await devtools.call("Page.enable", {}, sessionId);
+    await devtools.call("Page.addScriptToEvaluateOnNewDocument", { source: WATCH_PAGE }, sessionId);
     await devtools.call("Runtime.enable", {}, sessionId);
     const loaded = devtools.next("Page.loadEventFired");
     const navigation = await devtools.call("Page.navigate", { url: sceneUrl }, sessionId);
@@ -327,6 +376,7 @@ async function capture(chrome, sceneUrl) {
       if (!ok) fonts.push(`font ${show(font)} did not load (offline?); refusing to draw with fallback fonts`);
       else if (late) fonts.push(`font ${show(font)} loaded late: it was not ready when scene.ready resolved, so anything drawn before then used a fallback font; await document.fonts.load() for it inside ready`);
     }
+    fonts.push(...(await drawnEarly(run)));
     if (fonts.length) throw new Failure(fonts.join("\n"));
 
     if (!Array.isArray(state.problems)) throw new Failure("scene.problems() must return a list of strings");
@@ -338,11 +388,22 @@ async function capture(chrome, sceneUrl) {
       if (typeof url !== "string" || !url.startsWith(PNG_URL)) throw new Failure(`scene.frame(${i}) did not return a PNG data URL`);
       pngs.push(Buffer.from(url.slice(PNG_URL.length), "base64"));
     }
+    const early = await drawnEarly(run);
+    if (early.length) throw new Failure(early.join("\n"));
     return { meta, stats, pngs };
   } finally {
     devtools.stop();
     removeProfile(profile);
   }
+}
+
+/** One message per text the scene drew before its font loaded (see WATCH_PAGE). */
+async function drawnEarly(run) {
+  const early = await run("window.__flowGifEarly");
+  return early.map(
+    ({ font, text }) =>
+      `the scene drew ${show(text)} in ${font} before that font loaded, so the text is in a fallback font; await document.fonts.load() for every font inside ready, before drawing anything`,
+  );
 }
 
 async function evaluate(devtools, sessionId, expression) {

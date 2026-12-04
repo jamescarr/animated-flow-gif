@@ -97,7 +97,8 @@ window.scene = {
 
 * `meta` is malformed: sizes are not whole pixels, `frames` is not a whole number of at least 1, `fps` is not a whole number of centiseconds of at least 2 (50, 25, 20, 12.5 and 10 work), `fonts` is not a list of CSS font strings, or `keyColors` is not 1 to 32 distinct lowercase `#rrggbb` strings. All of these are reported at once.
 * A font in `meta.fonts` did not load. Offline renders would otherwise fall back silently.
-* A font in `meta.fonts` loaded after `ready` resolved: the scene drew its static layer before awaiting it, so that layer is in a fallback font. Await `document.fonts.load()` for every font inside `ready`.
+* A font in `meta.fonts` was not loaded yet when `ready` resolved: the scene never awaited it.
+* The scene drew text (`fillText` or `strokeText`) with a font that had not loaded. That text is in a fallback font, and a static layer drawn once keeps it even if the font is awaited afterwards. Await `document.fonts.load()` for every font inside `ready`, before drawing anything.
 * `problems()` returns anything.
 * A frame is not the size `meta` says, or has a transparent pixel. Paint an opaque background every frame.
 
@@ -162,7 +163,8 @@ Run after the last edit, not between edits.
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | Render fails with "did not load" | The font's stylesheet or file could not be fetched, or the `<link>` does not match `THEME` | Check the network and that the families in `<link>` are the ones in `THEME`. Do not weaken the check. |
-| Render fails with "loaded late" | `ready` did not await a font the scene draws with | `await document.fonts.load(font, text)` for every font in `meta.fonts` before drawing the static layer |
+| Render fails with "loaded late" | `ready` did not await a font listed in `meta.fonts` | `await document.fonts.load(font, text)` for every font in `meta.fonts` before drawing the static layer |
+| Render fails with "drew ... before that font loaded" | Text was drawn, usually the static layer, before the font was awaited | Move the drawing after the `await`. Awaiting afterwards does not redraw what is already on the canvas. |
 | Render fails with "rejected ... NetworkError" | A font file could not be fetched | Same as "did not load" |
 | Seam jump at the loop point | State straddles the wrap | Three copies, or align the cut times with the boundary |
 | Item doubled or missing near the wrap | Local time computed as `t + T` | Use `t0 + mod(t - t0, T)` and keep every life under `T` |
