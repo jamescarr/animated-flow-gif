@@ -1,0 +1,22 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # the oldest supported Node, and the newest stable release from actions/node-versions
+        # (`latest` would pick a nodejs.org prerelease)
+        node: ["22", "*"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: "${{ matrix.node }}", check-latest: true }
+      # the Agent Skills reference validator is a Python CLI; CI fetches it, the repo does not depend on it
+      - uses: astral-sh/setup-uv@v10.3.3
+      - run: uvx --from skills-ref==0.1.1 agentskills validate skills/animated-flow-gif
+      # renders the bundled scenes with the Chrome on the runner; their fonts come from Google Fonts
+      - run: node --test

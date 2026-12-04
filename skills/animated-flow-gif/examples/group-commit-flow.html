@@ -1,0 +1,513 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Ankusa group commit, animated</title>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Share+Tech+Mono&display=swap" rel="stylesheet">
+<style>
+  html, body { margin: 0; background: #0a0a0f; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="stage" width="800" height="450"></canvas>
+<script>
+/*
+ * Group commit as a factory floor: hooks stream in from six providers, fill four batcher
+ * partitions, hop into the writer's open group, slide into the store as one group, take one
+ * fsync, and ship out through the sinks while each provider gets its 201.
+ *
+ * Every frame is a pure function of t (seconds, period T). The schedule is precomputed once
+ * from a seeded PRNG; render_gif.mjs reads window.scene and encodes the frames.
+ * Open this file in a browser to watch the loop.
+ */
+(() => {
+  const W = 800, H = 450, FPS = 20, FRAMES = 240, T = 12;
+
+  // timing (seconds)
+  const FLY = 0.9, HOP = 0.45, SLIDE = 0.4, SYNC = 0.5, REPLY = 0.9, SHIP = 0.6, SHEDRET = 0.7;
+  const PIPE_SPEED = 180;                    // px/s inside a sink pipe
+  const GROUP_PERIOD = 3, GROUP_PHASE = 2.7; // G_j = 3j + 2.7
+  const CUT_PERIOD = 0.75, CUT_STAGGER = 0.1875;
+  const CAP = 24;                            // records one partition holds in the drawing
+
+  // colours
+  const PAPER = '#0a0a0f', PANEL = '#0e0e18', INK = '#f2f6ff', MAIN = '#cfd6e6', MUTED = '#9aa3b5';
+  const RULE = 'rgba(0,240,255,0.18)', RULE_SOLID = 'rgba(0,240,255,0.42)';
+  const CYAN = '#00f0ff', MAGENTA = '#ff00e6', GREEN = '#00ff9c', YELLOW = '#ffe600', RED = '#ff3355';
+  const ORANGE = '#ff8a00', VIOLET = '#a36bff';
+  const WRITER_FILL = '#1b1904', STORE_FILL = '#0a1d17', SINK_FILL = '#1c0a1b', SINK_TEXT = '#ffa8f6';
+
+  const PROVIDERS = [
+    { name: 'stripe', color: VIOLET }, { name: 'github', color: CYAN }, { name: 'shopify', color: GREEN },
+    { name: 'twilio', color: MAGENTA }, { name: 'slack', color: YELLOW }, { name: 'linear', color: ORANGE },
+  ];
+  const PROV_Y = [94, 146, 198, 250, 302, 354];
+  const PART_X = 180, PART_W = 104, PART_H = 56, PART_TOP = [82, 158, 234, 310];
+  const PART_CY = PART_TOP.map(y => y + 28);
+  const WRITER = { x: 340, y: 140, w: 104, h: 168 };
+  const STORE = { x: 500, y: 140, w: 104, h: 168 };
+  const SINKS = ['kafka', 'rabbitmq', 'nats', 'sqs'];
+  const SINK_CY = PART_CY;
+  const RAIL = [[596, 140], [596, 48], [104, 48], [104, 354]];
+  const HUD_X = [16, 146, 276, 406, 536, 666];
+
+  const F_LABEL = '500 11px "JetBrains Mono", monospace';
+  const F_TAG = '11px "Share Tech Mono", monospace';
+  const F_TITLE = '12px "Share Tech Mono", monospace';
+  const F_VAL = '600 18px "JetBrains Mono", monospace';
+  const F_BANNER = '600 13px "JetBrains Mono", monospace';
+  const F_503 = '600 12px "JetBrains Mono", monospace';
+
+  const cv = document.getElementById('stage');
+  const ctx = cv.getContext('2d');
+  const stats = { groups: [], shed: 0, maxGroup: 0 };
+  let hooks = [];
+  let groupSize = new Map();
+  let shedWindow = [0, 0];
+  let staticLayer = null;
+
+  // ---------- helpers ----------
+  function mulberry32(seed) {
+    return () => {
+      seed |= 0; seed = (seed + 0x6D2B79F5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const easeQuad = u => (u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2);
+  const easeCubic = u => (u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2);
+  const lerp = (a, b, u) => a + (b - a) * u;
+  const clamp01 = u => Math.max(0, Math.min(1, u));
+  const mod = (a, n) => ((a % n) + n) % n;
+  function bez(p0, c1, c2, p3, u) {
+    const v = 1 - u, a = v * v * v, b = 3 * v * v * u, c = 3 * v * u * u, d = u * u * u;
+    return [a * p0[0] + b * c1[0] + c * c2[0] + d * p3[0], a * p0[1] + b * c1[1] + c * c2[1] + d * p3[1]];
+  }
+  const partCell = (q, s) => [PART_X + 20 + (s % 8) * 8 + 3, PART_TOP[q] + 24 + (2 - Math.floor(s / 8)) * 8 + 3];
+  const boxCell = (box, s) => [box.x + 8 + (s % 11) * 8 + 3, box.y + 28 + (15 - Math.floor(s / 11)) * 8 + 3];
+  const groupCut = j => GROUP_PERIOD * j + GROUP_PHASE;
+
+  function replyPath(h) {
+    // (596,140) -> (596,48) -> (104,48) -> (104,y_p) -> (84,y_p)
+    const yp = PROV_Y[h.prov];
+    const pts = [[596, 140], [596, 48], [104, 48], [104, yp], [84, yp]];
+    const lens = [];
+    let total = 0;
+    for (let i = 0; i < 4; i++) {
+      const l = Math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]);
+      lens.push(l); total += l;
+    }
+    return { pts, lens, total };
+  }
+  function polyAt(path, u) {
+    let d = clamp01(u) * path.total;
+    for (let i = 0; i < path.lens.length; i++) {
+      if (d <= path.lens[i] || i === path.lens.length - 1) {
+        const f = path.lens[i] === 0 ? 0 : d / path.lens[i];
+        return [lerp(path.pts[i][0], path.pts[i + 1][0], f), lerp(path.pts[i][1], path.pts[i + 1][1], f)];
+      }
+      d -= path.lens[i];
+    }
+    return path.pts[path.pts.length - 1];
+  }
+
+  // ---------- schedule ----------
+  function precompute() {
+    const rand = mulberry32(0x201);
+    const base = [];
+    for (let q = 0; q < 4; q++) {
+      for (let n = 0; n < 96; n++) {
+        const a = (n + 0.5 + (rand() - 0.5) * 0.8) * 0.125;
+        base.push({ q, a, prov: Math.floor(rand() * 6), burst: false });
+      }
+    }
+    // the burst: one provider (shopify) floods partitions 1 and 2
+    for (let n = 0; n < 36; n++) {
+      base.push({ q: 1, a: 7.7375 + (n * 0.65) / 35, prov: 2, burst: true });
+      base.push({ q: 2, a: 7.925 + (n * 0.65) / 35, prov: 2, burst: true });
+    }
+    // three copies of the loop so buffers and groups near the wrap see their neighbours
+    const all = [];
+    for (const off of [-T, 0, T]) {
+      for (const b of base) all.push({ ...b, a: b.a + off, copy: off, shed: false });
+    }
+    all.sort((x, y) => x.a - y.a || x.q - y.q);
+
+    const batchCount = new Map();
+    for (const h of all) {
+      const m = Math.ceil((h.a - CUT_STAGGER * h.q) / CUT_PERIOD - 1e-9);
+      const key = h.q + ':' + m;
+      const n = batchCount.get(key) || 0;
+      if (n >= CAP) { h.shed = true; continue; }
+      batchCount.set(key, n + 1);
+      h.pslot = n;
+      h.cut = CUT_PERIOD * m + CUT_STAGGER * h.q;
+      h.w = h.cut + HOP;
+      h.j = Math.ceil((h.w - GROUP_PHASE) / GROUP_PERIOD - 1e-9);
+    }
+
+    const groups = new Map();
+    for (const h of all) {
+      if (h.shed) continue;
+      if (!groups.has(h.j)) groups.set(h.j, []);
+      groups.get(h.j).push(h);
+    }
+    groupSize = new Map();
+    for (const [j, list] of groups) {
+      list.sort((x, y) => x.w - y.w || x.q - y.q || x.pslot - y.pslot);
+      const N = list.length;
+      groupSize.set(j, N);
+      const G = groupCut(j), F = G + SLIDE + SYNC;
+      list.forEach((h, s) => {
+        h.gslot = s;
+        h.G = G; h.F = F;
+        h.sink = s % 4;
+        h.lane = [-8, 0, 8][s % 3];
+        h.replyStart = F + (0.5 * s) / N;
+        h.shipStart = F + 0.15 + (0.8 * s) / N;
+      });
+    }
+
+    hooks = all.filter(h => h.copy === 0);
+    for (const h of hooks) {
+      h.t0 = h.a - FLY;
+      const yp = PROV_Y[h.prov];
+      h.fly = [[84, yp], [132, yp], [132, PART_CY[h.q]], [PART_X, PART_CY[h.q]]];
+      if (!h.shed) h.reply = replyPath(h);
+    }
+
+    stats.groups = [0, 1, 2, 3].map(j => groupSize.get(j) || 0);
+    stats.shed = hooks.filter(h => h.shed).length;
+    stats.maxGroup = Math.max(...stats.groups);
+    const shedTimes = hooks.filter(h => h.shed).map(h => h.a);
+    shedWindow = shedTimes.length ? [Math.min(...shedTimes), Math.max(...shedTimes) + 0.6] : [0, 0];
+  }
+
+  // ---------- hook state at local time tau ----------
+  const tauOf = (h, t) => h.t0 + mod(t - h.t0, T);
+
+  function stateAt(h, tau) {
+    if (tau < h.t0) return null;
+    const color = PROVIDERS[h.prov].color;
+    if (tau < h.a) {
+      const p = bez(...h.fly, easeQuad((tau - h.t0) / FLY));
+      return { ph: 'in', x: p[0], y: p[1], a: 1, c: color, fly: true };
+    }
+    if (h.shed) {
+      if (tau >= h.a + SHEDRET) return null;
+      const p = bez(...h.fly, 1 - (tau - h.a) / SHEDRET);
+      return { ph: 'shed', x: p[0], y: p[1], a: 1, c: RED, fly: true };
+    }
+    if (tau < h.cut) {
+      const p = partCell(h.q, h.pslot);
+      return { ph: 'buf', x: p[0], y: p[1], a: 1, c: color, fly: false };
+    }
+    if (tau < h.w) {
+      const s = partCell(h.q, h.pslot), e = boxCell(WRITER, h.gslot);
+      const p = bez(s, [312, s[1]], [312, e[1]], e, easeCubic((tau - h.cut) / HOP));
+      return { ph: 'hop', x: p[0], y: p[1], a: 1, c: color, fly: true };
+    }
+    if (tau < h.G) {
+      const p = boxCell(WRITER, h.gslot);
+      return { ph: 'grp', x: p[0], y: p[1], a: 1, c: color, fly: false };
+    }
+    const sc = boxCell(STORE, h.gslot);
+    if (tau < h.G + SLIDE) {
+      const u = easeCubic((tau - h.G) / SLIDE);
+      const w = boxCell(WRITER, h.gslot);
+      return { ph: 'slide', x: lerp(w[0], sc[0], u), y: lerp(w[1], sc[1], u), a: lerp(1, 0.4, u), c: color, fly: false };
+    }
+    if (tau < h.F) return { ph: 'uns', x: sc[0], y: sc[1], a: 0.4, c: color, fly: false };
+    if (tau < h.shipStart) return { ph: 'dur', x: sc[0], y: sc[1], a: 1, c: color, fly: false };
+    const sy = SINK_CY[h.sink] + h.lane;
+    if (tau < h.shipStart + SHIP) {
+      const p = bez(sc, [640, sc[1]], [640, sy], [676, sy], easeQuad((tau - h.shipStart) / SHIP));
+      return { ph: 'ship', x: p[0], y: p[1], a: 1, c: color, fly: true };
+    }
+    const x = 676 + PIPE_SPEED * (tau - h.shipStart - SHIP);
+    if (x >= 806) return null;
+    return { ph: 'pipe', x, y: sy, a: 1, c: color, fly: true };
+  }
+
+  function replyAt(h, tau) {
+    if (h.shed || tau < h.replyStart || tau >= h.replyStart + REPLY) return null;
+    const p = polyAt(h.reply, (tau - h.replyStart) / REPLY);
+    return { x: p[0], y: p[1], c: PROVIDERS[h.prov].color };
+  }
+
+  // ---------- drawing primitives ----------
+  function text(s, x, y, font, color, align = 'left', spacing = '0em') {
+    ctx.font = font; ctx.fillStyle = color; ctx.textAlign = align; ctx.letterSpacing = spacing;
+    ctx.fillText(s, x, y);
+  }
+  function rrect(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); }
+  function square(x, y, color, alpha, size = 6) {
+    ctx.globalAlpha = alpha; ctx.fillStyle = color;
+    ctx.fillRect(Math.round(x - size / 2), Math.round(y - size / 2), size, size);
+  }
+  function hollow(x, y, color, alpha) {
+    ctx.globalAlpha = alpha; ctx.strokeStyle = color; ctx.lineWidth = 1.5;
+    ctx.strokeRect(Math.round(x - 3) + 0.75, Math.round(y - 3) + 0.75, 4.5, 4.5);
+  }
+  const GHOSTS = [[0.05, 0.45], [0.10, 0.25], [0.15, 0.12]];
+
+  function buildStatic() {
+    staticLayer = document.createElement('canvas');
+    staticLayer.width = W; staticLayer.height = H;
+    drawStatic(staticLayer.getContext('2d'));
+  }
+
+  function drawStatic(g) {
+    const t = (s, x, y, font, color, align = 'left', spacing = '0em') => {
+      g.font = font; g.fillStyle = color; g.textAlign = align; g.letterSpacing = spacing; g.fillText(s, x, y);
+    };
+    g.fillStyle = PAPER; g.fillRect(0, 0, W, H);
+    g.strokeStyle = 'rgba(0,240,255,0.05)'; g.lineWidth = 1;
+    g.beginPath();
+    for (let x = 0; x <= W; x += 24) { g.moveTo(x + 0.5, 0); g.lineTo(x + 0.5, H); }
+    for (let y = 0; y <= H; y += 24) { g.moveTo(0, y + 0.5); g.lineTo(W, y + 0.5); }
+    g.stroke();
+
+    t('ANKUSA · GROUP COMMIT', 16, 24, F_TITLE, CYAN, 'left', '0.17em');
+
+    // return rail
+    g.setLineDash([4, 3]); g.strokeStyle = 'rgba(0,240,255,0.30)'; g.lineWidth = 1;
+    g.beginPath(); g.moveTo(RAIL[0][0] + 0.5, RAIL[0][1]);
+    for (const p of RAIL.slice(1)) g.lineTo(p[0] + 0.5, p[1] + 0.5);
+    g.stroke(); g.setLineDash([]);
+    t('201 ONLY AFTER FSYNC', 350, 42, F_TAG, CYAN, 'center', '0.14em');
+
+    // column labels
+    t('PROVIDERS', 16, 70, F_TAG, MUTED, 'left', '0.14em');
+    [['EDGE', 130], ['BATCHER ×4', 232], ['QUEUE.WRITER', 392], ['STORE', 552], ['DISPATCH', 640], ['SINKS', 730]]
+      .forEach(([s, x]) => t(s, x, 70, F_TAG, MUTED, 'center', '0.14em'));
+
+    // connectors
+    g.lineWidth = 1; g.strokeStyle = RULE;
+    for (let q = 0; q < 4; q++) {
+      g.beginPath(); g.moveTo(284, PART_CY[q]); g.bezierCurveTo(312, PART_CY[q], 312, 224, 340, 224); g.stroke();
+    }
+    g.beginPath(); g.moveTo(444, 224.5); g.lineTo(500, 224.5); g.stroke();
+    g.strokeStyle = 'rgba(255,0,230,0.30)';
+    for (let k = 0; k < 4; k++) {
+      g.beginPath(); g.moveTo(604, 224); g.bezierCurveTo(640, 224, 640, SINK_CY[k], 676, SINK_CY[k]); g.stroke();
+    }
+
+    // providers and edge
+    PROVIDERS.forEach((p, i) => {
+      g.fillStyle = p.color; g.beginPath(); g.arc(84, PROV_Y[i], 5, 0, Math.PI * 2); g.fill();
+      t(p.name, 72, PROV_Y[i] + 4, F_LABEL, MAIN, 'right');
+    });
+    g.fillStyle = RULE_SOLID; g.fillRect(128, 84, 4, 280);
+
+    // partitions
+    for (let q = 0; q < 4; q++) {
+      g.beginPath(); g.roundRect(PART_X, PART_TOP[q], PART_W, PART_H, 6);
+      g.fillStyle = PANEL; g.fill(); g.strokeStyle = RULE_SOLID; g.lineWidth = 1; g.stroke();
+      t('p' + q, PART_X + 8, PART_TOP[q] + 16, F_LABEL, MAIN);
+    }
+
+    // writer, store
+    [[WRITER, WRITER_FILL, YELLOW, 'GROUP'], [STORE, STORE_FILL, GREEN, 'WAL']].forEach(([b, fill, stroke, label]) => {
+      g.beginPath(); g.roundRect(b.x, b.y, b.w, b.h, 6);
+      g.fillStyle = fill; g.fill(); g.globalAlpha = 0.7; g.strokeStyle = stroke; g.lineWidth = 1; g.stroke(); g.globalAlpha = 1;
+      t(label, b.x + 8, b.y + 16, F_LABEL, stroke);
+    });
+
+    // sinks: open pipes running off the right edge
+    SINKS.forEach((name, k) => {
+      const cy = SINK_CY[k];
+      g.fillStyle = SINK_FILL; g.fillRect(676, cy - 16, W - 676, 32);
+      g.globalAlpha = 0.7; g.strokeStyle = MAGENTA; g.lineWidth = 1;
+      g.beginPath();
+      g.moveTo(676, cy - 15.5); g.lineTo(W, cy - 15.5);
+      g.moveTo(676, cy + 15.5); g.lineTo(W, cy + 15.5);
+      g.moveTo(676.5, cy - 16); g.lineTo(676.5, cy + 16);
+      g.stroke(); g.globalAlpha = 1;
+      t(name, 684, cy - 20, F_LABEL, SINK_TEXT);
+    });
+
+    // HUD tile frames and labels
+    ['IN FLIGHT', 'BUFFERED', 'OPEN GROUP', 'UNSYNCED', '201 / FSYNC', '503 SHED'].forEach((label, i) => {
+      g.beginPath(); g.roundRect(HUD_X[i], 390, 122, 44, 4);
+      g.fillStyle = PANEL; g.fill(); g.strokeStyle = RULE; g.lineWidth = 1; g.stroke();
+      t(label, HUD_X[i] + 10, 406, F_TAG, MUTED, 'left', '0.14em');
+    });
+  }
+
+  // ---------- one frame ----------
+  function render(i) {
+    const t = mod(i, FRAMES) / FPS;
+    ctx.globalAlpha = 1;
+    ctx.drawImage(staticLayer, 0, 0);
+
+    const phi = mod(t - GROUP_PHASE, GROUP_PERIOD);
+    const jCut = Math.floor((t - GROUP_PHASE) / GROUP_PERIOD + 1e-9);
+    const nCut = groupSize.get(mod(jCut, 4)) || 0;
+    const jF = Math.floor((t - GROUP_PHASE - SLIDE - SYNC) / GROUP_PERIOD + 1e-9);
+    const nF = groupSize.get(mod(jF, 4)) || 0;
+
+    // store flash under the cells
+    if (phi >= 0.9 && phi < 1.3) {
+      const u = (phi - 0.9) / 0.4;
+      ctx.globalAlpha = 0.18 * (1 - u); ctx.fillStyle = GREEN;
+      rrect(STORE.x, STORE.y, STORE.w, STORE.h, 6); ctx.fill();
+    }
+
+    // hooks: gather states
+    const counts = { in: 0, buf: 0, hop: 0, grp: 0, slide: 0, uns: 0, dur: 0, ship: 0, pipe: 0, shed: 0 };
+    const perPart = [0, 0, 0, 0];
+    const cells = [], flying = [], replies = [], rings = [];
+    const shedHit = [false, false, false, false];
+    for (const h of hooks) {
+      const tau = tauOf(h, t);
+      const s = stateAt(h, tau);
+      if (s) {
+        counts[s.ph]++;
+        if (s.ph === 'buf') perPart[h.q]++;
+        if (s.fly) {
+          const ghosts = [];
+          for (const [d, a] of GHOSTS) {
+            const gs = stateAt(h, tau - d);
+            if (gs && gs.ph === s.ph) ghosts.push([gs, a]);
+          }
+          flying.push([s, ghosts]);
+        } else cells.push(s);
+      }
+      const r = replyAt(h, tau);
+      if (r) {
+        const ghosts = [];
+        for (const [d, a] of GHOSTS) {
+          const gr = replyAt(h, tau - d);
+          if (gr) ghosts.push([gr, a]);
+        }
+        replies.push([r, ghosts]);
+      }
+      if (tau - h.t0 < 0.25) rings.push([PROV_Y[h.prov], PROVIDERS[h.prov].color, (tau - h.t0) / 0.25]);
+      if (h.shed && tau >= h.a && tau < h.a + 0.3) shedHit[h.q] = true;
+    }
+
+    // spawn rings
+    ctx.lineWidth = 1;
+    for (const [y, c, u] of rings) {
+      ctx.globalAlpha = 0.8 * (1 - u); ctx.strokeStyle = c;
+      ctx.beginPath(); ctx.arc(84, y, 5 + 6 * u, 0, Math.PI * 2); ctx.stroke();
+    }
+
+    // cells resting in boxes
+    for (const s of cells) square(s.x, s.y, s.c, s.a);
+
+    // moving sprites: halo, trail, head
+    for (const [s, ghosts] of flying) {
+      square(s.x, s.y, s.c, 0.22, 10);
+      for (const [gs, a] of ghosts) square(gs.x, gs.y, gs.c, a);
+      square(s.x, s.y, s.c, 1);
+    }
+    for (const [r, ghosts] of replies) {
+      for (const [gr, a] of ghosts) hollow(gr.x, gr.y, gr.c, a);
+      hollow(r.x, r.y, r.c, 1);
+    }
+    ctx.globalAlpha = 1;
+
+    // stroke effects
+    ctx.lineWidth = 2;
+    if (phi < 0.4) {
+      ctx.strokeStyle = YELLOW; rrect(WRITER.x, WRITER.y, WRITER.w, WRITER.h, 6); ctx.stroke();
+    }
+    if (phi >= 0.4 && phi < 0.9) {
+      const y = STORE.y + (STORE.h * (phi - 0.4)) / 0.5;
+      ctx.fillStyle = GREEN; ctx.fillRect(STORE.x, Math.round(y) - 1, STORE.w, 2);
+    }
+    if (phi >= 0.9 && phi < 1.3) {
+      const u = (phi - 0.9) / 0.4;
+      ctx.lineWidth = 1.5; ctx.globalAlpha = 1 - u; ctx.strokeStyle = INK;
+      rrect(STORE.x, STORE.y, STORE.w, STORE.h, 6); ctx.stroke();
+      const e = 16 * u;
+      ctx.lineWidth = 1; ctx.globalAlpha = 0.8 * (1 - u); ctx.strokeStyle = GREEN;
+      rrect(STORE.x - e, STORE.y - e, STORE.w + 2 * e, STORE.h + 2 * e, 6 + e); ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+    ctx.lineWidth = 2; ctx.strokeStyle = RED;
+    for (let q = 0; q < 4; q++) if (shedHit[q]) { rrect(PART_X, PART_TOP[q], PART_W, PART_H, 6); ctx.stroke(); }
+
+    // partition meters, counts
+    for (let q = 0; q < 4; q++) {
+      const n = perPart[q];
+      text(String(n).padStart(2, '0') + '/' + CAP, PART_X + 96, PART_TOP[q] + 16, F_LABEL, n >= CAP ? RED : MUTED, 'right');
+    }
+    text(String(counts.grp), WRITER.x + 96, WRITER.y + 16, F_LABEL, YELLOW, 'right');
+    text(String(counts.slide + counts.uns + counts.dur), STORE.x + 96, STORE.y + 16, F_LABEL, GREEN, 'right');
+
+    // state tag
+    let tag, tagColor;
+    if (phi < 0.4) { tag = 'APPLY · sync: false'; tagColor = YELLOW; }
+    else if (phi < 0.9) { tag = 'SYNCER · FSYNC'; tagColor = GREEN; }
+    else if (phi < 1.5) { tag = 'DURABLE · 201 SENT'; tagColor = CYAN; }
+    else { tag = 'WRITER · MERGING BATCHES'; tagColor = MUTED; }
+    text(tag, 784, 24, F_TAG, tagColor, 'right', '0.14em');
+
+    // :wake and banner
+    if (phi >= 0.9 && phi < 1.4) text(':wake', 640, 86, F_LABEL, MAGENTA, 'center');
+    if (phi >= 0.9 && phi < 2.1) {
+      ctx.globalAlpha = phi < 1.8 ? 1 : 1 - (phi - 1.8) / 0.3;
+      text('1 FSYNC', 552, 330, F_BANNER, GREEN, 'center');
+      text('→ ' + nCut + ' × 201', 552, 348, F_BANNER, CYAN, 'center');
+      ctx.globalAlpha = 1;
+    }
+    if (t >= shedWindow[0] && t < shedWindow[1]) text('503 · Retry-After: 1', 16, 380, F_503, RED);
+
+    // HUD values
+    const hud = [
+      [String(counts.in), INK],
+      [String(counts.buf + counts.hop), CYAN],
+      [String(counts.grp), YELLOW],
+      [String(counts.slide + counts.uns), GREEN],
+      [String(nF), CYAN],
+      [String(counts.shed), counts.shed > 0 ? RED : MUTED],
+    ];
+    hud.forEach(([v, c], k) => text(v, HUD_X[k] + 10, 426, F_VAL, c));
+    ctx.globalAlpha = 1;
+  }
+
+  // ---------- public contract ----------
+  const ready = (async () => {
+    await Promise.all([
+      document.fonts.load('500 11px "JetBrains Mono"', 'p0 0123456789/ kafka rabbitmq nats sqs :wake stripe github shopify twilio slack linear GROUP WAL'),
+      document.fonts.load('600 18px "JetBrains Mono"', '0123456789'),
+      document.fonts.load('600 13px "JetBrains Mono"', '1 FSYNC → × 201'),
+      document.fonts.load('600 12px "JetBrains Mono"', '503 · Retry-After: 1'),
+      document.fonts.load('11px "Share Tech Mono"', 'ANKUSA · GROUP COMMIT ×.:'),
+      document.fonts.load('12px "Share Tech Mono"', 'ANKUSA · GROUP COMMIT'),
+    ]);
+    await document.fonts.ready;
+    precompute();
+    buildStatic();
+    if (!navigator.webdriver) {
+      const loop = () => { render(Math.floor((performance.now() / 1000) * FPS)); requestAnimationFrame(loop); };
+      requestAnimationFrame(loop);
+    }
+  })();
+
+  window.scene = {
+    meta: {
+      width: W, height: H, fps: FPS, frames: FRAMES,
+      // checked by render_gif.mjs: these must have loaded, and these colours stay exact in the palette
+      fonts: ['500 11px "JetBrains Mono"', '600 18px "JetBrains Mono"', '11px "Share Tech Mono"'],
+      keyColors: [PAPER, INK, VIOLET, CYAN, GREEN, MAGENTA, YELLOW, ORANGE, RED],
+    },
+    ready,
+    frame(i) { render(i); return cv.toDataURL('image/png'); },
+    stats,
+    problems() {
+      const out = [];
+      if (stats.maxGroup > 176) out.push(`a group of ${stats.maxGroup} hooks does not fit the writer's 176-cell grid`);
+      if (stats.shed < 20) out.push(`the burst sheds ${stats.shed} hooks, expected at least 20`);
+      return out;
+    },
+  };
+})();
+</script>
+</body>
+</html>

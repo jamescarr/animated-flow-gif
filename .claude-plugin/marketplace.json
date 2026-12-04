@@ -1,0 +1,12 @@
+{
+  "name": "jamescarr-animated-flow-gif",
+  "description": "Animated flow GIFs by James Carr",
+  "owner": { "name": "James Carr", "url": "https://github.com/jamescarr" },
+  "plugins": [
+    {
+      "name": "animated-flow-gif",
+      "source": "./",
+      "description": "Looping flow GIFs from one HTML canvas scene (skill: animated-flow-gif)."
+    }
+  ]
+}
