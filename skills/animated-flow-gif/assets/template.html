@@ -35,9 +35,10 @@
   // ---------- THEME: the only place colors and fonts are chosen ----------
   // Match the site the GIF will sit on. Everything else (tints, rules, the grid, meta.keyColors,
   // meta.fonts) is derived from this block, so it cannot drift from it. Use lowercase #rrggbb.
+  // The default is the sprawl theme of jamescarr.github.io, whose posts sit on --panel-bg.
   const THEME = {
-    paper: '#0a0a0f',            // the ground the GIF sits on
-    panel: '#0e0e18',            // HUD tiles
+    paper: '#0e0e18',            // the surface directly behind the GIF (not necessarily the page background)
+    panel: '#12121e',            // HUD tiles: one layer above paper
     ink: '#f2f6ff',              // the strongest text
     text: '#cfd6e6',             // labels
     muted: '#9aa3b5',            // captions and idle state

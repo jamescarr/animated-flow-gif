@@ -62,15 +62,15 @@ const THEME = {
 
 To match a site, read its CSS (background, text and link colors, custom properties, `font-family`) and fill the block from it:
 
-* `paper` is the page background at the GIF's edge, so the figure has no visible box. Use a deliberately different card color only if the site draws figures as cards.
-* `ink`, `text` and `muted` are the heading, body and caption colors. `panel` is a step off `paper` toward `ink`.
+* `paper` is the surface directly behind the GIF, so the figure has no visible box. That is often not the page background: a site may put posts in a card or panel. In the browser, walk up from the `<img>` through its parents to the first opaque `getComputedStyle(el).backgroundColor`, and use that. Use a deliberately different color only if the site draws figures as cards.
+* `ink`, `text` and `muted` are the heading, body and caption colors. `panel` is the site's next layer up from `paper` (a raised panel color if it has one), or a step toward `ink`. `muted` may be lighter than the site's dimmest text color: 11 px canvas text needs 4.5:1 against `paper`.
 * `accent` is the site's link or brand color.
 * One color per source, apart in hue and each readable against `paper`. `batch` and `out` are the two stage colors, different from each other.
 * `fail` is for refusals and errors only. Never give it to a source.
 * Colors are lowercase `#rrggbb`. Only the colors in `meta.keyColors` stay exact in the GIF; the template lists the ones it draws. A scene that draws more must add them, at most 32 in all.
 * When `mono` or `caps` change, swap the `<link>` in the page head for the same families. The renderer refuses to draw in a fallback font, so a family that cannot be fetched fails the render.
 
-The default is neon on near-black. A light preset, rendered and checked at the same size and speed:
+The default is neon on near-black, the sprawl theme of jamescarr.github.io. A light preset, rendered and checked at the same size and speed:
 
 ```js
 const THEME = {
