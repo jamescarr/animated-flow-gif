@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Animated figure template</title>
+<!-- Swap this link when THEME.mono or THEME.caps change. The renderer refuses to draw in a fallback font. -->
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Share+Tech+Mono&display=swap" rel="stylesheet">
+<style>
+  html, body { margin: 0; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="stage" width="800" height="450"></canvas>
+<script>
+/*
+ * Starter for an animated flow figure: items from three sources stream into a batch box, the box
+ * flushes every 3 s, and the items ship out through a pipe. Copy it next to your content, replace
+ * the mechanism and the THEME, and render it:
+ *
+ *     node <skill-dir>/scripts/render_gif.mjs my-scene.html my-scene.gif
+ *
+ * Open the file in a browser to watch the loop live.
+ *
+ * The rules this template keeps (the animated-flow-gif skill explains each):
+ *   - a frame is a pure function of t; the only randomness is a seeded PRNG used once, up front
+ *   - every item's whole life is shorter than T, so one local time per item covers it
+ *   - flush times sit on the loop boundary, so no batch straddles the wrap; if state does carry
+ *     across it (a buffer with a cap, shedding), simulate three copies of the loop instead, as
+ *     examples/group-commit-flow.html does
+ *   - every number on screen is a count of sprites on screen at t
+ *   - no gradients, no shadowBlur: they band in a 255-color GIF
+ */
+(() => {
+  // ---------- THEME: the only place colors and fonts are chosen ----------
+  // Match the site the GIF will sit on. Everything else (tints, rules, the grid, meta.keyColors,
+  // meta.fonts) is derived from this block, so it cannot drift from it. Use lowercase #rrggbb.
+  const THEME = {
+    paper: '#0a0a0f',            // the ground the GIF sits on
+    panel: '#0e0e18',            // HUD tiles
+    ink: '#f2f6ff',              // the strongest text
+    text: '#cfd6e6',             // labels
+    muted: '#9aa3b5',            // captions and idle state
+    accent: '#00f0ff',           // title, rules, grid
+    batch: '#ffe600',            // the stage where items accumulate
+    out: '#ff00e6',              // the stage items ship out through
+    fail: '#ff3355',             // refusals and errors only; this starter never draws it
+    sources: ['#00f0ff', '#ff00e6', '#00ff9c'],   // one per source
+    mono: '"JetBrains Mono"',    // numbers and labels
+    caps: '"Share Tech Mono"',   // small capitals
+  };
+
+  const W = 800, H = 450, FPS = 20, T = 12, FRAMES = T * FPS;
+
+  // timing: seconds and px/s
+  const FLY = 0.8, SHIP = 0.6, PIPE_SPEED = 180, CUT_PERIOD = 3, PER_BATCH = 30;
+  // a cell is owned by one item at a time: a batch leaves its cells in [LEAVE_AT, LEAVE_AT + LEAVE_SPREAD]
+  // after the flush, and the next batch may only land LAND_GAP after it (problems() checks the order)
+  const LEAVE_AT = 0.05, LEAVE_SPREAD = 0.4, LAND_GAP = 0.6;
+
+  // ---------- colors and fonts, derived ----------
+  const rgb = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
+  const mix = (a, b, t) => '#' + rgb(a).map((v, i) => Math.round(v + (rgb(b)[i] - v) * t).toString(16).padStart(2, '0')).join('');
+  const veil = (hex, alpha) => `rgba(${rgb(hex).join(',')},${alpha})`;
+
+  const { paper: PAPER, panel: PANEL, ink: INK, text: MAIN, muted: MUTED, accent: ACCENT, batch: BATCH, out: OUT } = THEME;
+  const RULE = veil(ACCENT, 0.18), GRID = veil(ACCENT, 0.05);
+  const BOX_FILL = mix(PAPER, BATCH, 0.07), PIPE_FILL = mix(PAPER, OUT, 0.07), PIPE_TEXT = mix(OUT, INK, 0.68);
+
+  // EDIT: one source per row, colored by THEME.sources
+  const SOURCES = [
+    { name: 'alpha', y: 150 },
+    { name: 'beta', y: 225 },
+    { name: 'gamma', y: 300 },
+  ].map((s, i) => ({ ...s, color: THEME.sources[i] }));
+  const COLS = 10, ROWS = 8, CELLS = COLS * ROWS;
+  const BOX = { x: 330, y: 170, w: 96, h: 100 };        // cells: pitch 8, size 6, origin (x+8, y+28)
+  const PIPE = { x: 560, cy: 220, h: 32 };              // open pipe running off the right edge
+  const HUD_X = [16, 146, 276];
+
+  // every font the canvas draws with; meta.fonts lists them and `ready` loads them
+  const FONTS = {
+    label: `500 11px ${THEME.mono}`,
+    tag: `11px ${THEME.caps}`,
+    title: `12px ${THEME.caps}`,
+    val: `600 18px ${THEME.mono}`,
+    banner: `600 13px ${THEME.mono}`,
+  };
+  // the characters the scene draws; a font only loads the subsets that cover what it is asked for
+  const GLYPHS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 ·:.-';
+
+  const cv = document.getElementById('stage');
+  const ctx = cv.getContext('2d');
+  document.documentElement.style.background = PAPER;
+  const stats = { batches: [], maxBatch: 0 };
+  let items = [];
+  let staticLayer = null;
+
+  // ---------- helpers ----------
+  function mulberry32(seed) {
+    return () => {
+      seed |= 0; seed = (seed + 0x6D2B79F5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const easeQuad = u => (u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2);
+  const mod = (a, n) => ((a % n) + n) % n;
+  function bez(p0, c1, c2, p3, u) {
+    const v = 1 - u, a = v * v * v, b = 3 * v * v * u, c = 3 * v * u * u, d = u * u * u;
+    return [a * p0[0] + b * c1[0] + c * c2[0] + d * p3[0], a * p0[1] + b * c1[1] + c * c2[1] + d * p3[1]];
+  }
+  const cell = s => [BOX.x + 8 + (s % COLS) * 8 + 3, BOX.y + 28 + (ROWS - 1 - Math.floor(s / COLS)) * 8 + 3];
+
+  // ---------- schedule ----------
+  function precompute() {
+    const rand = mulberry32(1);
+    const batches = T / CUT_PERIOD;
+    const groups = [];
+    for (let j = 0; j < batches; j++) {
+      const g = [];
+      for (let k = 0; k < PER_BATCH; k++) {
+        const span = CUT_PERIOD - LAND_GAP;
+        const a = CUT_PERIOD * j + LAND_GAP + ((k + 0.5 + (rand() - 0.5) * 0.6) * span) / PER_BATCH;
+        const h = { a, src: Math.floor(rand() * SOURCES.length), t0: a - FLY, j, slot: k };
+        h.F = CUT_PERIOD * (j + 1);                      // when this batch flushes
+        g.push(h);
+        items.push(h);
+      }
+      groups.push(g);
+    }
+    for (const g of groups) {
+      g.forEach(h => {
+        h.N = g.length;
+        h.shipStart = h.F + LEAVE_AT + (LEAVE_SPREAD * h.slot) / h.N;
+        h.lane = [-8, 0, 8][h.slot % 3];
+        const y = SOURCES[h.src].y;
+        h.fly = [[84, y], [200, y], [250, cell(h.slot)[1]], cell(h.slot)];
+      });
+    }
+    stats.batches = groups.map(g => g.length);
+    stats.maxBatch = Math.max(...stats.batches);
+  }
+
+  // ---------- item state at local time tau ----------
+  const tauOf = (h, t) => h.t0 + mod(t - h.t0, T);
+
+  function stateAt(h, tau) {
+    if (tau < h.t0) return null;
+    const color = SOURCES[h.src].color;
+    if (tau < h.a) {
+      const p = bez(...h.fly, easeQuad((tau - h.t0) / FLY));
+      return { ph: 'in', x: p[0], y: p[1], c: color, fly: true };
+    }
+    const c = cell(h.slot);
+    if (tau < h.shipStart) return { ph: 'box', x: c[0], y: c[1], c: color, fly: false };
+    const py = PIPE.cy + h.lane;
+    if (tau < h.shipStart + SHIP) {
+      const p = bez(c, [500, c[1]], [520, py], [PIPE.x, py], easeQuad((tau - h.shipStart) / SHIP));
+      return { ph: 'ship', x: p[0], y: p[1], c: color, fly: true };
+    }
+    const x = PIPE.x + PIPE_SPEED * (tau - h.shipStart - SHIP);
+    return x >= 806 ? null : { ph: 'pipe', x, y: py, c: color, fly: true };
+  }
+
+  // ---------- drawing ----------
+  function text(g, s, x, y, font, color, align = 'left', spacing = '0em') {
+    g.font = `${font}, monospace`; g.fillStyle = color; g.textAlign = align; g.letterSpacing = spacing; g.fillText(s, x, y);
+  }
+  function square(x, y, color, alpha, size = 6) {
+    ctx.globalAlpha = alpha; ctx.fillStyle = color;
+    ctx.fillRect(Math.round(x - size / 2), Math.round(y - size / 2), size, size);
+  }
+  const GHOSTS = [[0.05, 0.45], [0.10, 0.25], [0.15, 0.12]];
+
+  function drawStatic(g) {
+    g.fillStyle = PAPER; g.fillRect(0, 0, W, H);
+    g.strokeStyle = GRID; g.lineWidth = 1; g.beginPath();
+    for (let x = 0; x <= W; x += 24) { g.moveTo(x + 0.5, 0); g.lineTo(x + 0.5, H); }
+    for (let y = 0; y <= H; y += 24) { g.moveTo(0, y + 0.5); g.lineTo(W, y + 0.5); }
+    g.stroke();
+
+    text(g, 'MECHANISM · NAME', 16, 24, FONTS.title, ACCENT, 'left', '0.17em');   // EDIT
+    text(g, 'SOURCES', 16, 110, FONTS.tag, MUTED, 'left', '0.14em');
+    text(g, 'BATCHER', BOX.x + BOX.w / 2, 110, FONTS.tag, MUTED, 'center', '0.14em');
+    text(g, 'SINK', 680, 110, FONTS.tag, MUTED, 'center', '0.14em');
+
+    SOURCES.forEach(s => {
+      g.fillStyle = s.color; g.beginPath(); g.arc(84, s.y, 5, 0, Math.PI * 2); g.fill();
+      text(g, s.name, 72, s.y + 4, FONTS.label, MAIN, 'right');
+    });
+
+    g.beginPath(); g.roundRect(BOX.x, BOX.y, BOX.w, BOX.h, 6);
+    g.fillStyle = BOX_FILL; g.fill(); g.globalAlpha = 0.7; g.strokeStyle = BATCH; g.lineWidth = 1; g.stroke(); g.globalAlpha = 1;
+    text(g, 'BATCH', BOX.x + 8, BOX.y + 16, FONTS.label, BATCH);
+
+    g.fillStyle = PIPE_FILL; g.fillRect(PIPE.x, PIPE.cy - PIPE.h / 2, W - PIPE.x, PIPE.h);
+    g.globalAlpha = 0.7; g.strokeStyle = OUT; g.lineWidth = 1; g.beginPath();
+    g.moveTo(PIPE.x, PIPE.cy - PIPE.h / 2 + 0.5); g.lineTo(W, PIPE.cy - PIPE.h / 2 + 0.5);
+    g.moveTo(PIPE.x, PIPE.cy + PIPE.h / 2 - 0.5); g.lineTo(W, PIPE.cy + PIPE.h / 2 - 0.5);
+    g.moveTo(PIPE.x + 0.5, PIPE.cy - PIPE.h / 2); g.lineTo(PIPE.x + 0.5, PIPE.cy + PIPE.h / 2);
+    g.stroke(); g.globalAlpha = 1;
+    text(g, 'queue', PIPE.x + 8, PIPE.cy - 22, FONTS.label, PIPE_TEXT);              // EDIT
+
+    ['IN FLIGHT', 'IN BATCH', 'IN PIPE'].forEach((label, i) => {                      // EDIT
+      g.beginPath(); g.roundRect(HUD_X[i], 390, 122, 44, 4);
+      g.fillStyle = PANEL; g.fill(); g.strokeStyle = RULE; g.lineWidth = 1; g.stroke();
+      text(g, label, HUD_X[i] + 10, 406, FONTS.tag, MUTED, 'left', '0.14em');
+    });
+  }
+
+  function render(i) {
+    const t = mod(i, FRAMES) / FPS;
+    ctx.globalAlpha = 1;
+    ctx.drawImage(staticLayer, 0, 0);
+
+    const phi = mod(t, CUT_PERIOD);                                   // time since the latest flush
+    const latest = mod(Math.floor(t / CUT_PERIOD) - 1, stats.batches.length);
+
+    const counts = { in: 0, box: 0, ship: 0, pipe: 0 };
+    const cells = [], flying = [];
+    for (const h of items) {
+      const tau = tauOf(h, t);
+      const s = stateAt(h, tau);
+      if (!s) continue;
+      counts[s.ph]++;
+      if (!s.fly) { cells.push(s); continue; }
+      const ghosts = [];
+      for (const [d, a] of GHOSTS) {
+        const g = stateAt(h, tau - d);
+        if (g && g.ph === s.ph) ghosts.push([g, a]);
+      }
+      flying.push([s, ghosts]);
+    }
+
+    for (const s of cells) square(s.x, s.y, s.c, 1);
+    for (const [s, ghosts] of flying) {
+      square(s.x, s.y, s.c, 0.22, 10);                                // halo
+      for (const [g, a] of ghosts) square(g.x, g.y, g.c, a);          // trail
+      square(s.x, s.y, s.c, 1);
+    }
+    ctx.globalAlpha = 1;
+
+    if (phi < 0.4) {                                                  // flush flash
+      ctx.lineWidth = 2; ctx.strokeStyle = BATCH;
+      ctx.beginPath(); ctx.roundRect(BOX.x, BOX.y, BOX.w, BOX.h, 6); ctx.stroke();
+    }
+    if (phi < 1.2) {
+      ctx.globalAlpha = phi < 0.9 ? 1 : 1 - (phi - 0.9) / 0.3;
+      text(ctx, `FLUSH · ${stats.batches[latest]}`, BOX.x + BOX.w / 2, BOX.y + BOX.h + 22, FONTS.banner, BATCH, 'center');
+      ctx.globalAlpha = 1;
+    }
+    text(ctx, String(counts.box), BOX.x + 88, BOX.y + 16, FONTS.label, BATCH, 'right');
+    text(ctx, phi < 0.4 ? 'FLUSHING' : 'FILLING', 784, 24, FONTS.tag, phi < 0.4 ? BATCH : MUTED, 'right', '0.14em');
+
+    [[counts.in, INK], [counts.box, BATCH], [counts.pipe + counts.ship, OUT]]
+      .forEach(([v, c], k) => text(ctx, String(v), HUD_X[k] + 10, 426, FONTS.val, c));
+  }
+
+  // ---------- public contract (render_gif.mjs reads this) ----------
+  const ready = (async () => {
+    await Promise.all(Object.values(FONTS).map(font => document.fonts.load(font, GLYPHS)));
+    await document.fonts.ready;
+    precompute();
+    staticLayer = document.createElement('canvas');
+    staticLayer.width = W; staticLayer.height = H;
+    drawStatic(staticLayer.getContext('2d'));
+    if (!navigator.webdriver) {                                       // preview when opened by hand
+      const loop = () => { render(Math.floor((performance.now() / 1000) * FPS)); requestAnimationFrame(loop); };
+      requestAnimationFrame(loop);
+    }
+  })();
+
+  window.scene = {
+    meta: {
+      width: W, height: H, fps: FPS, frames: FRAMES,
+      // the renderer refuses to draw if one of these faces did not load, or loaded after `ready`
+      fonts: Object.values(FONTS),
+      // colors that carry meaning stay exact in the GIF palette: 1 to 32, distinct, lowercase
+      keyColors: [...new Set([PAPER, INK, ACCENT, ...THEME.sources, BATCH, OUT])],
+    },
+    ready,
+    frame(i) { render(i); return cv.toDataURL('image/png'); },
+    stats,
+    problems() {                                                      // schedule sanity, fails the render
+      const out = [];
+      if (stats.maxBatch > CELLS) out.push(`a batch of ${stats.maxBatch} does not fit the box's ${CELLS} cells`);
+      if (LEAVE_AT + LEAVE_SPREAD >= LAND_GAP) out.push('the next batch lands in cells the last one has not left yet');
+      if (THEME.sources.length < SOURCES.length) out.push(`THEME.sources has ${THEME.sources.length} colors for ${SOURCES.length} sources`);
+      return out;
+    },
+  };
+})();
+</script>
+</body>
+</html>
