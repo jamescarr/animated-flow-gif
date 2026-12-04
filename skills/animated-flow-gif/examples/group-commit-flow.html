@@ -5,7 +5,7 @@
 <title>Ankusa group commit, animated</title>
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Share+Tech+Mono&display=swap" rel="stylesheet">
 <style>
-  html, body { margin: 0; background: #0a0a0f; }
+  html, body { margin: 0; background: #0e0e18; }
   canvas { display: block; }
 </style>
 </head>
@@ -31,12 +31,13 @@
   const CUT_PERIOD = 0.75, CUT_STAGGER = 0.1875;
   const CAP = 24;                            // records one partition holds in the drawing
 
-  // colours
-  const PAPER = '#0a0a0f', PANEL = '#0e0e18', INK = '#f2f6ff', MAIN = '#cfd6e6', MUTED = '#9aa3b5';
+  // colours: the sprawl theme of jamescarr.github.io. A post sits on --panel-bg (#0e0e18), not on the
+  // page's --dark-bg, so that is the paper; --panel-bg-raised (#12121e) is the layer above it.
+  const PAPER = '#0e0e18', PANEL = '#12121e', INK = '#f2f6ff', MAIN = '#cfd6e6', MUTED = '#9aa3b5';
   const RULE = 'rgba(0,240,255,0.18)', RULE_SOLID = 'rgba(0,240,255,0.42)';
   const CYAN = '#00f0ff', MAGENTA = '#ff00e6', GREEN = '#00ff9c', YELLOW = '#ffe600', RED = '#ff3355';
   const ORANGE = '#ff8a00', VIOLET = '#a36bff';
-  const WRITER_FILL = '#1b1904', STORE_FILL = '#0a1d17', SINK_FILL = '#1c0a1b', SINK_TEXT = '#ffa8f6';
+  const WRITER_FILL = '#1f1d16', STORE_FILL = '#0d1f21', SINK_FILL = '#1f0d26', SINK_TEXT = '#ffa8f6';   // 7% of yellow, green, magenta over PAPER
 
   const PROVIDERS = [
     { name: 'stripe', color: VIOLET }, { name: 'github', color: CYAN }, { name: 'shopify', color: GREEN },

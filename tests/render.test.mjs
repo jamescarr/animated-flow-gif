@@ -285,7 +285,7 @@ describe("the bundled scenes", network, () => {
       const size = fs.statSync(out).size;
       assert.ok(size < 4_000_000, `${size} bytes`);
       const gif = decodeGif(fs.readFileSync(out), (i) => i === 0);
-      assert.deepEqual(pixel(gif, 0, 5, 5), [10, 10, 15], "the paper color is exact");
+      assert.deepEqual(pixel(gif, 0, 5, 5), [14, 14, 24], "the paper color is exact");
     });
   }
 });
